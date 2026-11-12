@@ -203,3 +203,15 @@ Each record:
 | --- | --- | --- |
 | 139 | Release Client by AC Request | a single element (tag 65) carries the station MAC; any value other than 6 bytes is rejected |
 | 145 / 146 | WTP channel utilization report / ack | element 0xFE20 |
+
+## 4. Ruijie (RG-AP120-A / RG-AP1920)
+
+RG-AP120-A uses a plaintext CAPWAP control channel; RG-AP1920 is DTLS-capable.
+Private configuration rides bare top-level elements (`{u16 vsp_id, u16 len, value}`)
+or the RFC Vendor Specific Payload (element 37).
+
+| Element / VSP | Name | Value layout | Direction | Source |
+| --- | --- | --- | --- | --- |
+| 0x33DD01 message type | WLAN configuration update | standard Add WLAN element (1024) per WLAN | AC→WTP | code |
+| 0x33DD02 message type | WLAN configuration update response | element 33 = Result Code | WTP→AC | code |
+| VSP 0x13EB | Per-STA RIPT PMK/state sync | opaque; not a WLAN configuration channel | WTP→AC | code |

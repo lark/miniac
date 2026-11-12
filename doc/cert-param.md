@@ -19,6 +19,7 @@ The AC resolves one server identity per WTP profile, in this order:
 | `certs/default/server.pem` | Shared default identity (RSA-2048) |
 | `certs/h3c/server.pem` | Optional H3C field override (not shipped) |
 | `certs/tplink/server.pem` | Optional TP-Link field override (not shipped) |
+| `certs/ruijie/server.pem` | Optional Ruijie field override (not shipped) |
 | `certs/rfc/server.pem` | Optional generic-profile field override (not shipped) |
 
 Each file is a PEM bundle containing the X.509 leaf certificate followed by the
@@ -63,6 +64,8 @@ intermediate or root is shipped or sent.
 | TP-Link TL-AP1300GI-PoE | `certs/default/server.pem` (RSA-2048) | Lab-tested: DTLS, Join, Configure, Run |
 | TP-Link 7AP3602HI-PoE | `certs/default/server.pem` (RSA-2048) | Same libcyassl 5.0.1 stack, static analysis only; not hardware-tested |
 | H3C AX60 (SWBA1B0) | `certs/default/server.pem` (RSA-2048) | Lab-tested: DTLS, Join, Configure, Run |
+| Ruijie RG-AP120-A | plaintext control channel | No DTLS on the AP |
+| Ruijie RG-AP1920 | `certs/default/server.pem` (RSA-2048) | DTLS-capable RGOS build, not hardware-tested |
 | RFC / unknown WTP | `certs/default/server.pem` (RSA-2048) | Generic fallback |
 
 Vendor override directories still win over the defaults, so a field unit that

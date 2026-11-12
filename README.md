@@ -4,9 +4,9 @@ A CAPWAP Access Controller for multi-vendor access points, written in Rust.
 
 ## Status
 
-Early-stage but functional. The two AP families below have been tested on
-real hardware through join, configuration and Run. Everything else should be
-treated as experimental.
+Early-stage but functional. The H3C AX60 and TP-Link TL-AP1300GI have been
+tested on real hardware through join, configuration and Run. Ruijie support is
+experimental.
 
 ## Supported access points
 
@@ -14,9 +14,11 @@ treated as experimental.
 |---|---|---|
 | H3C | AX60 (SWBA1B0) | Tested on hardware |
 | TP-Link | TL-AP1300GI-PoE | Tested on hardware |
+| Ruijie | RG-AP120-A | Experimental |
+| Ruijie | RG-AP1920 | Experimental |
 
-Other H3C and TP-Link AP models supporting FIT mode may work but have not been
-verified.
+Other H3C, TP-Link and Ruijie AP models supporting FIT mode may work but have
+not been verified.
 
 ## Features
 
@@ -25,9 +27,9 @@ verified.
   address
 - DTLS control channel with static-RSA cipher suites, automatic per-vendor
   identity selection and out-of-box default certificates
-- Vendor-aware framing and private message elements: RFC 5415, H3C and TP-Link
+- Vendor-aware framing and private message elements: RFC 5415, H3C, TP-Link and Ruijie
 - WLAN and radio configuration with AC-wide templates plus per-AP overrides
-- Firmware upload and upgrade (H3C and TP-Link image formats)
+- Firmware upload and upgrade (H3C, TP-Link and Ruijie image formats)
 - Client station tracking, forced disconnect, AP reset/disable and LED control
 - Embedded web UI and REST API, with session-cookie authentication and a
   configurable lifetime
@@ -163,8 +165,10 @@ Notes:
 ## Certificates
 
 The repository ships a self-signed, redistributable DTLS identity under
-`certs/default/server.pem` (RSA-2048, SHA-256). Both tested AP families — H3C
+`certs/default/server.pem` (RSA-2048, SHA-256). The tested AP families — H3C
 AX60 and TP-Link TL-AP1300GI — complete the static-RSA handshake with it.
+Ruijie support is experimental: the RG-AP120-A uses a plaintext control channel
+and the RG-AP1920 uses DTLS.
 
 Resolution order per AP profile:
 
@@ -229,32 +233,18 @@ restrict the INI file to the service account (`chmod 600`).
 
 - [doc/cert-param.md](doc/cert-param.md) — DTLS identity parameters and coverage
 - [doc/radio-settings-coverage.md](doc/radio-settings-coverage.md) — vendor radio settings matrix
-- [doc/vendor-messages-elements.md](doc/vendor-messages-elements.md) — H3C/TP-Link private messages
+- [doc/vendor-messages-elements.md](doc/vendor-messages-elements.md) — vendor private messages and elements (TP-Link, H3C, Ruijie)
 - [doc/rfc5415.txt](doc/rfc5415.txt), [doc/rfc5416.txt](doc/rfc5416.txt) — protocol references
 
 ## Development
 
-```sh
-cargo check
-cargo test
-cargo build --release
-```
-
-The release profile is tuned for binary size (`opt-level = "z"`, LTO,
-`codegen-units = 1`, `panic = "abort"`, stripped symbols).
-
-Layout:
-
-| Path | Contents |
-|---|---|
-| `src/` | CAPWAP core, session handling, persistence, web plane |
-| `src/vendor/` | RFC/H3C/TP-Link framing, profiles and private elements |
-| `src/web/` | Axum routes and embedded frontend |
-| `doc/` | Protocol notes, settings coverage and certificate documentation |
+Build, test and repository layout notes are in
+[doc/development.md](doc/development.md).
 
 ## Limitations
 
-- Only the APs listed above have been tested on hardware.
+- Only the H3C AX60 and TP-Link TL-AP1300GI have been tested on hardware; the
+  other listed models and vendors are experimental.
 - DTLS is server-only; static RSA provides no forward secrecy. Both are
   constraints of the tested firmware, not preferences.
 - Protocol models for 802.11k/v/r roaming and 802.1X/RSN are present but not yet

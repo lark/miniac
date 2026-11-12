@@ -439,16 +439,6 @@ pub fn join_response(seq: u32, ac_ip: Ipv4Addr, ac_name: &[u8], ok: bool) -> Ctr
     msg
 }
 
-/// TP-Link private "WLAN Configuration Update Request/Response"
-/// (`0x0033DD01`/`0x0033DD02`, AC100 `CWWTPManageRunAcRequestMessage` and the
-/// WTP's `CWWTPEnterRun` dispatcher). Not an RFC 5415 message number: the
-/// TL-AP1300GI rejects the RFC Configuration Update Request (7) path for WLANs
-/// - `CWParseConfigurationUpdateRequest` 0x42d660 admits only private elements
-/// and drops elements 1024/1027 - so WLAN configuration reaches the WTP only
-/// through this message, sent while it runs.
-pub const WLAN_CONFIG_UPDATE_REQ: u32 = 0x0033_dd01;
-pub const WLAN_CONFIG_UPDATE_RESP: u32 = 0x0033_dd02;
-
 /// Private 9 security options. The byte at value offset 8 selects the
 /// security section; the WTP handler (0x44ecd0) dispatches on 1..3 and treats
 /// anything else as invalid, so an open WLAN must omit the element instead of
@@ -554,7 +544,7 @@ fn add_wlan_value(w: &config::WlanConfig) -> Vec<u8> {
     v
 }
 
-/// WLAN Configuration Update Request (0x0033DD01) carrying one WLAN.
+/// IEEE 802.11 WLAN Configuration Update Request (0x0033DD01) carrying one WLAN.
 ///
 /// Element order mirrors AC100's own push: the IEEE 802.11 Add WLAN element
 /// first, the private 9 security payload next, then the private 7 (Add MAC ACL)
@@ -566,7 +556,7 @@ fn add_wlan_value(w: &config::WlanConfig) -> Vec<u8> {
 /// per-WLAN, so a set of WLANs is pushed as a sequence of messages, one per
 /// WLAN.
 pub fn wlan_config_update_request(seq: u32, w: &config::WlanConfig) -> CtrlMsg {
-    let mut msg = CtrlMsg::new(WLAN_CONFIG_UPDATE_REQ, seq)
+    let mut msg = CtrlMsg::new(MsgType::WLAN_CONFIG_UPDATE_REQ, seq)
         .add_elem(MsgElemType::ADD_WLAN, &add_wlan_value(w));
     if let Some(para) = wsrv_para(w) {
         msg = msg.add_element(vendor_specific(vec![(priv_id::WSRV_PARA, para)]));
@@ -581,7 +571,7 @@ pub fn wlan_config_update_request(seq: u32, w: &config::WlanConfig) -> CtrlMsg {
 /// the same message family addresses a WLAN by `{radio, wlan}`.
 pub const WLAN_IDS_PER_RADIO: u8 = 8;
 
-/// WLAN Configuration Update Request (0x0033DD01) deleting one WLAN slot.
+/// IEEE 802.11 WLAN Configuration Update Request (0x0033DD01) deleting one WLAN slot.
 ///
 /// Add WLAN only appends to the WTP's own table, so the factory SSIDs it holds
 /// (`office1_*`, `Guest_*`) survive a plain push; they go away only through
@@ -591,7 +581,8 @@ pub const WLAN_IDS_PER_RADIO: u8 = 8;
 /// `CWParseDelWlanValue` 0x4543dc and `WlanCmpHandle` 0x450af8 read it, hence
 /// the two-byte RFC 5416 6.4 value with no private element.
 pub fn wlan_config_del_request(seq: u32, radio_id: u8, wlan_id: u8) -> CtrlMsg {
-    CtrlMsg::new(WLAN_CONFIG_UPDATE_REQ, seq).add_elem(MsgElemType::DEL_WLAN, &[radio_id, wlan_id])
+    CtrlMsg::new(MsgType::WLAN_CONFIG_UPDATE_REQ, seq)
+        .add_elem(MsgElemType::DEL_WLAN, &[radio_id, wlan_id])
 }
 
 /// Top-level element 51 carrying the periodic per-radio station report. TP-Link
@@ -1329,7 +1320,7 @@ mod tests {
             ..config::WlanConfig::default()
         };
         let msg = wlan_config_update_request(21, &w);
-        assert_eq!(msg.hdr.msg_type, WLAN_CONFIG_UPDATE_REQ);
+        assert_eq!(msg.hdr.msg_type, MsgType::WLAN_CONFIG_UPDATE_REQ);
         let e = elems(&msg);
         assert_eq!(e.len(), 3);
         // AC100's own order: Add WLAN, then the private 9 security payload,
@@ -1498,7 +1489,7 @@ mod tests {
     #[test]
     fn wlan_config_del_request_is_del_wlan_only() {
         let msg = wlan_config_del_request(31, 2, 5);
-        assert_eq!(msg.hdr.msg_type, WLAN_CONFIG_UPDATE_REQ);
+        assert_eq!(msg.hdr.msg_type, MsgType::WLAN_CONFIG_UPDATE_REQ);
         let e = elems(&msg);
         assert_eq!(e.len(), 1);
         // RFC 5416 6.4 value: radio id then WLAN id. The Delete WLAN element is

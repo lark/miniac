@@ -431,6 +431,14 @@ impl MsgType {
     pub const STATION_CONFIG_REQ: u32 = 25;
     pub const STATION_CONFIG_RESP: u32 = 26;
 
+    /// IEEE 802.11 WLAN Configuration Request (IANA CAPWAP message type
+    /// 3398913, RFC 5416 3.1). Sent by the AC to configure a WLAN on a
+    /// running WTP.
+    pub const WLAN_CONFIG_UPDATE_REQ: u32 = 0x0033_dd01;
+    /// IEEE 802.11 WLAN Configuration Response (IANA CAPWAP message type
+    /// 3398914, RFC 5416 3.2).
+    pub const WLAN_CONFIG_UPDATE_RESP: u32 = 0x0033_dd02;
+
     /// H3C Release Client by AC Request/Response (AX60 `CW_MSG_TYPE_VALUE_
     /// RELEASE_CLIENT_BY_AC_REQUEST`, WTP.dis `CWWTPManageGenericRunMessage`
     /// `v62 == 139`). Not an RFC 5415 message number; the AC evicts one station
@@ -1152,8 +1160,8 @@ pub static MSG_SCHEMAS: Lazy<HashMap<u32, MsgSchema>> = Lazy::new(|| {
     // what it accepted. Neither is an RFC 5415 message number, so the schema
     // accepts any of those elements in any order and multiplicity.
     for id in [
-        crate::vendor::tplink::WLAN_CONFIG_UPDATE_REQ,
-        crate::vendor::tplink::WLAN_CONFIG_UPDATE_RESP,
+        MsgType::WLAN_CONFIG_UPDATE_REQ,
+        MsgType::WLAN_CONFIG_UPDATE_RESP,
     ] {
         m.insert(
             id,
