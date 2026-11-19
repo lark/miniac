@@ -35,6 +35,11 @@ pub enum Akm {
     PskSae,
     /// WPA3-SAE (personal) only.
     Sae,
+    /// WPA2/WPA3 802.1X (WPA-Enterprise), authenticated by RADIUS.
+    Dot1x,
+    /// 802.11r fast-transition 802.1X. Carried in the model but gated until an
+    /// AP-side PMK relay exists.
+    FtDot1x,
 }
 
 impl Akm {
@@ -45,6 +50,8 @@ impl Akm {
             Akm::Psk => "psk",
             Akm::PskSae => "psk-sae",
             Akm::Sae => "sae",
+            Akm::Dot1x => "dot1x",
+            Akm::FtDot1x => "ft-dot1x",
         }
     }
 
@@ -54,6 +61,8 @@ impl Akm {
             "psk" => Some(Akm::Psk),
             "psk-sae" => Some(Akm::PskSae),
             "sae" => Some(Akm::Sae),
+            "dot1x" => Some(Akm::Dot1x),
+            "ft-dot1x" => Some(Akm::FtDot1x),
             _ => None,
         }
     }
@@ -66,6 +75,8 @@ impl Akm {
             Akm::Psk => 1,
             Akm::PskSae => 2,
             Akm::Sae => 3,
+            Akm::Dot1x => 4,
+            Akm::FtDot1x => 5,
         }
     }
 
@@ -75,8 +86,79 @@ impl Akm {
     }
 
     /// Whether the AKM requires a WPA passphrase.
+    pub fn requires_psk(self) -> bool {
+        matches!(self, Akm::Psk | Akm::PskSae | Akm::Sae)
+    }
+
+    /// Whether the AKM authenticates through RADIUS (802.1X / WPA-Enterprise).
+    pub fn is_enterprise(self) -> bool {
+        matches!(self, Akm::Dot1x | Akm::FtDot1x)
+    }
+
+    /// Whether the AKM secures the link at all.
     pub fn secured(self) -> bool {
         !matches!(self, Akm::Open)
+    }
+}
+
+/// Where an enterprise WLAN's RADIUS endpoint comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RadiusSource {
+    /// The AC's own 802.1X authenticator. The address, port and secret are
+    /// filled in from the live session and `dot1x_config` when the WLAN is
+    /// pushed, so changing the secret or the AC address needs no re-save.
+    Builtin,
+    /// An operator-supplied RADIUS server, stored on the SSID verbatim.
+    #[default]
+    External,
+}
+
+impl RadiusSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RadiusSource::Builtin => "builtin",
+            RadiusSource::External => "external",
+        }
+    }
+
+    pub fn from_str(s: &str) -> Option<RadiusSource> {
+        match s {
+            "builtin" => Some(RadiusSource::Builtin),
+            "external" => Some(RadiusSource::External),
+            _ => None,
+        }
+    }
+}
+
+/// RADIUS endpoints of an enterprise WLAN. Accounting is expressible but not
+/// used by this AC yet (`acct_port` 0 = no accounting).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RadiusPolicy {
+    pub source: RadiusSource,
+    /// Authentication server IPv4 address or host name. Empty for `Builtin`,
+    /// whose endpoint is resolved at push time.
+    pub auth_server: String,
+    pub auth_port: u16,
+    /// Accounting server; empty means no accounting (`acct_port` must then be
+    /// 0).
+    pub acct_server: String,
+    /// 0 = accounting disabled.
+    pub acct_port: u16,
+    /// Shared secret for an external server. Never stored for `Builtin`; the
+    /// AC's own secret comes from `dot1x_config`.
+    pub secret: Option<String>,
+}
+
+impl Default for RadiusPolicy {
+    fn default() -> Self {
+        RadiusPolicy {
+            source: RadiusSource::default(),
+            auth_server: String::new(),
+            auth_port: 1812,
+            acct_server: String::new(),
+            acct_port: 0,
+            secret: None,
+        }
     }
 }
 
@@ -206,15 +288,91 @@ impl AuthType {
 pub struct SecurityPolicy {
     pub akm: Akm,
     pub cipher: Cipher,
-    /// WPA passphrase (8..63 chars) when the AKM is secured.
+    /// WPA passphrase (8..63 chars) when the AKM is PSK-based.
     pub psk: Option<String>,
     pub pmf: Pmf,
+    /// RADIUS endpoints when the AKM is enterprise-based.
+    pub radius: Option<RadiusPolicy>,
 }
 
 impl SecurityPolicy {
-    /// Whether the policy requires a passphrase.
+    /// Whether the policy secures the link (any non-open AKM).
     pub fn secured(&self) -> bool {
         self.akm.secured()
+    }
+
+    /// Model invariants: the AKM decides whether a passphrase or a RADIUS
+    /// policy applies, and an external endpoint must be complete. Vendor
+    /// support is a separate (capability) decision.
+    pub fn validate(&self) -> anyhow::Result<()> {
+        match self.akm {
+            Akm::Open => {
+                if self.psk.is_some() {
+                    anyhow::bail!("an open network cannot carry a passphrase");
+                }
+                if self.radius.is_some() {
+                    anyhow::bail!("an open network cannot carry a RADIUS policy");
+                }
+            }
+            Akm::Psk | Akm::PskSae | Akm::Sae => {
+                let len = self.psk.as_deref().map(str::len).unwrap_or(0);
+                if !(8..=63).contains(&len) {
+                    anyhow::bail!("psk must be 8..63 characters for a PSK network");
+                }
+                if self.radius.is_some() {
+                    anyhow::bail!("a PSK network cannot carry a RADIUS policy");
+                }
+                // WPA3 forbids TKIP, and both SAE forms depend on protected
+                // management frames: SAE-only requires them, the WPA2/WPA3
+                // transition mode requires them at least to be capable.
+                if matches!(self.akm, Akm::PskSae | Akm::Sae) {
+                    if self.cipher != Cipher::Ccmp {
+                        anyhow::bail!("WPA3 requires AES/CCMP");
+                    }
+                    if self.pmf == Pmf::Disabled {
+                        anyhow::bail!("WPA3 requires management-frame protection");
+                    }
+                }
+                if self.akm == Akm::Sae && self.pmf != Pmf::Required {
+                    anyhow::bail!("WPA3-SAE requires PMF to be required");
+                }
+            }
+            Akm::Dot1x | Akm::FtDot1x => {
+                if self.psk.is_some() {
+                    anyhow::bail!("an 802.1X network cannot carry a passphrase");
+                }
+                // Enterprise is an RSN with 802.11w support; the TP-Link dms
+                // encoder pins the cipher to AES/CCMP.
+                if self.pmf == Pmf::Disabled {
+                    anyhow::bail!("802.1X requires management-frame protection");
+                }
+                if self.cipher != Cipher::Ccmp {
+                    anyhow::bail!("802.1X requires AES/CCMP");
+                }
+                let radius = self
+                    .radius
+                    .as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("an 802.1X network requires a RADIUS policy"))?;
+                if radius.source == RadiusSource::External {
+                    if radius.auth_server.trim().is_empty() {
+                        anyhow::bail!("an external RADIUS server address is required");
+                    }
+                    if radius.auth_port == 0 {
+                        anyhow::bail!("the RADIUS authentication port must be non-zero");
+                    }
+                    if radius.acct_port != 0 && radius.acct_server.trim().is_empty() {
+                        anyhow::bail!("an accounting port requires an accounting server");
+                    }
+                    if !radius.acct_server.trim().is_empty() && radius.acct_port == 0 {
+                        anyhow::bail!("an accounting server requires a non-zero accounting port");
+                    }
+                    if radius.secret.as_deref().unwrap_or("").is_empty() {
+                        anyhow::bail!("an external RADIUS shared secret is required");
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The Add WLAN authentication-type byte for this policy: RSN once a key
@@ -367,6 +525,8 @@ impl WlanConfig {
             1 => Akm::Psk,
             2 => Akm::PskSae,
             3 => Akm::Sae,
+            4 => Akm::Dot1x,
+            5 => Akm::FtDot1x,
             other => anyhow::bail!("unsupported akm rank {other}"),
         };
         let cipher = Cipher::from_wire(body[3] as u32)
@@ -385,6 +545,7 @@ impl WlanConfig {
             cipher,
             psk,
             pmf: Pmf::Disabled,
+            radius: None,
         })
     }
 }
@@ -646,6 +807,7 @@ mod tests {
                 akm: Akm::Open,
                 cipher: Cipher::Ccmp,
                 psk: None,
+                radius: None,
                 pmf: Pmf::Disabled,
             },
             ..WlanConfig::default()
@@ -670,6 +832,7 @@ mod tests {
                 akm: Akm::Sae,
                 cipher: Cipher::Ccmp,
                 psk: Some("person0finterest".into()),
+                radius: None,
                 pmf: Pmf::Disabled,
             },
             ..WlanConfig::default()
@@ -685,6 +848,124 @@ mod tests {
             "person0finterest".len()
         );
         assert_eq!(WlanConfig::decode_security(&body).unwrap(), w.security);
+    }
+
+    #[test]
+    fn enterprise_akm_tokens_and_policy_validation() {
+        assert_eq!(Akm::from_str("dot1x"), Some(Akm::Dot1x));
+        assert_eq!(Akm::from_str("ft-dot1x"), Some(Akm::FtDot1x));
+        assert_eq!(Akm::Dot1x.as_str(), "dot1x");
+        assert!(Akm::Dot1x.is_enterprise());
+        assert!(!Akm::Dot1x.requires_psk());
+        assert!(Akm::Dot1x.secured());
+
+        let radius = RadiusPolicy {
+            source: RadiusSource::External,
+            auth_server: "10.0.0.9".into(),
+            auth_port: 1812,
+            acct_server: String::new(),
+            acct_port: 0,
+            secret: Some("s3cret".into()),
+        };
+        let mut policy = SecurityPolicy {
+            akm: Akm::Dot1x,
+            cipher: Cipher::Ccmp,
+            psk: None,
+            pmf: Pmf::Capable,
+            radius: Some(radius.clone()),
+        };
+        policy.validate().unwrap();
+        assert_eq!(policy.auth_type(), AuthType::Rsn);
+
+        // An enterprise policy without RADIUS, or with a passphrase, is
+        // rejected before any vendor encoding.
+        policy.radius = None;
+        assert!(policy.validate().is_err());
+        policy.radius = Some(radius);
+        policy.psk = Some("passphrase0".into());
+        assert!(policy.validate().is_err());
+
+        // Enterprise is an RSN with protected management frames and AES.
+        let mut enterprise = SecurityPolicy {
+            akm: Akm::Dot1x,
+            cipher: Cipher::Ccmp,
+            psk: None,
+            pmf: Pmf::Disabled,
+            radius: Some(RadiusPolicy {
+                source: RadiusSource::Builtin,
+                ..RadiusPolicy::default()
+            }),
+        };
+        assert!(enterprise.validate().is_err());
+        enterprise.pmf = Pmf::Capable;
+        enterprise.cipher = Cipher::Tkip;
+        assert!(enterprise.validate().is_err());
+        enterprise.cipher = Cipher::Ccmp;
+        enterprise.validate().unwrap();
+
+        // A built-in source needs no stored endpoint (resolved at push time).
+        let builtin = SecurityPolicy {
+            akm: Akm::Dot1x,
+            cipher: Cipher::Ccmp,
+            psk: None,
+            pmf: Pmf::Capable,
+            radius: Some(RadiusPolicy {
+                source: RadiusSource::Builtin,
+                ..RadiusPolicy::default()
+            }),
+        };
+        builtin.validate().unwrap();
+
+        // A PSK policy cannot carry RADIUS.
+        let psk_with_radius = SecurityPolicy {
+            akm: Akm::Psk,
+            cipher: Cipher::Ccmp,
+            psk: Some("passphrase0".into()),
+            pmf: Pmf::Disabled,
+            radius: Some(RadiusPolicy::default()),
+        };
+        assert!(psk_with_radius.validate().is_err());
+    }
+
+    #[test]
+    fn wpa3_combination_rules() {
+        let build = |akm: Akm, cipher: Cipher, pmf: Pmf| SecurityPolicy {
+            akm,
+            cipher,
+            psk: Some("passphrase0".into()),
+            pmf,
+            radius: None,
+        };
+
+        // WPA2-PSK keeps the wide compatibility window.
+        build(Akm::Psk, Cipher::Tkip, Pmf::Disabled)
+            .validate()
+            .unwrap();
+
+        // The transition mode forbids TKIP and needs PMF at least capable.
+        assert!(build(Akm::PskSae, Cipher::Ccmp, Pmf::Disabled)
+            .validate()
+            .is_err());
+        assert!(build(Akm::PskSae, Cipher::Tkip, Pmf::Capable)
+            .validate()
+            .is_err());
+        build(Akm::PskSae, Cipher::Ccmp, Pmf::Capable)
+            .validate()
+            .unwrap();
+        build(Akm::PskSae, Cipher::Ccmp, Pmf::Required)
+            .validate()
+            .unwrap();
+
+        // SAE-only requires PMF to be required.
+        assert!(build(Akm::Sae, Cipher::Ccmp, Pmf::Capable)
+            .validate()
+            .is_err());
+        assert!(build(Akm::Sae, Cipher::Tkip, Pmf::Required)
+            .validate()
+            .is_err());
+        build(Akm::Sae, Cipher::Ccmp, Pmf::Required)
+            .validate()
+            .unwrap();
     }
 
     #[test]

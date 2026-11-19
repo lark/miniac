@@ -1265,6 +1265,7 @@ mod tests {
                 akm: config::Akm::Psk,
                 cipher: config::Cipher::Ccmp,
                 psk: Some("abcdefgh".into()),
+                radius: None,
                 pmf: config::Pmf::Disabled,
             },
             ..config::WlanConfig::default()
@@ -1315,6 +1316,7 @@ mod tests {
                 akm: config::Akm::Psk,
                 cipher: config::Cipher::Ccmp,
                 psk: Some("person0finterest".into()),
+                radius: None,
                 pmf: config::Pmf::Disabled,
             },
             ..config::WlanConfig::default()

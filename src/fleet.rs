@@ -521,6 +521,7 @@ pub fn assess_ap(policy: &SecurityPolicy, caps: Option<&ProductCaps>) -> Assessm
         akm: Akm::Psk,
         cipher: Cipher::Ccmp,
         psk: None,
+        radius: None,
         pmf: Pmf::Disabled,
     };
     if !caps.supports_policy(&floor) {
@@ -565,6 +566,7 @@ fn candidates() -> Vec<SecurityPolicy> {
                 akm,
                 cipher,
                 psk: None,
+                radius: None,
                 pmf: Pmf::Disabled,
             });
         }
@@ -626,6 +628,7 @@ pub fn recommend(
             akm: Akm::Psk,
             cipher: Cipher::TkipCcmp,
             psk: rec.policy.psk.clone(),
+            radius: None,
             pmf: Pmf::Disabled,
         });
         rec.assessment.push(
@@ -653,6 +656,7 @@ pub fn recommend(
                     akm: Akm::Psk,
                     cipher: Cipher::Ccmp,
                     psk: None,
+                    radius: None,
                     pmf: Pmf::Disabled,
                 },
                 legacy: None,
@@ -677,6 +681,7 @@ mod tests {
             akm,
             cipher,
             psk: Some("person0finterest".into()),
+            radius: None,
             pmf: Pmf::Disabled,
         }
     }

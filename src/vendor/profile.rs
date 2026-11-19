@@ -241,6 +241,17 @@ impl VendorProfile {
                                 .to_string(),
                         ),
                     ),
+                    // FIT mode has no 802.1X surface. The capability gate keeps
+                    // an enterprise SSID out of an H3C push; this arm only makes
+                    // the mapping total and is never used on the wire.
+                    Akm::Dot1x | Akm::FtDot1x => (
+                        0,
+                        Some(
+                            "H3C FIT mode has no 802.1X configuration; an enterprise \
+                             SSID must not be pushed to this AP"
+                                .to_string(),
+                        ),
+                    ),
                 };
                 SecurityFields {
                     encrypt,
@@ -256,6 +267,11 @@ impl VendorProfile {
                 let mut warnings = Vec::new();
                 let akm = match policy.akm {
                     Akm::Open | Akm::Psk => policy.akm,
+                    // The dms generation carries the RADIUS endpoint in the
+                    // enterprise form of the security option; the AC100
+                    // generation has no such block, so the capability gate
+                    // keeps those WLANs off its APs.
+                    Akm::Dot1x | Akm::FtDot1x => policy.akm,
                     Akm::PskSae | Akm::Sae => {
                         warnings.push(
                             "TP-Link AC100 supports WPA2-PSK only; WPA3 is pushed as WPA2-PSK"

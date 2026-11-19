@@ -73,6 +73,90 @@ CREATE TABLE IF NOT EXISTS security_profiles (
     caps    INTEGER NOT NULL DEFAULT 0     -- RsnCaps bitmask
 );
 
+-- 802.1X authenticator configuration. The AC terminates RADIUS on behalf of
+-- the WTP (AP): `builtin` answers EAP locally, `external` proxies to an
+-- upstream RADIUS server. `shared_secret` is the secret configured on the
+-- APs' auth_server_shared_secret. A single row (id = 1) holds the defaults.
+CREATE TABLE IF NOT EXISTS dot1x_config (
+    id              INTEGER PRIMARY KEY CHECK (id = 1),
+    enabled         INTEGER NOT NULL DEFAULT 0,
+    listen_port     INTEGER NOT NULL DEFAULT 1812,
+    server_ip       TEXT NOT NULL DEFAULT '',   -- RADIUS bind address ('' = all interfaces)
+    shared_secret   TEXT NOT NULL DEFAULT '',
+    provider        TEXT NOT NULL DEFAULT 'builtin', -- builtin | external
+    method          TEXT NOT NULL DEFAULT 'peap',    -- peap | ttls | tls
+    upstream_addr   TEXT NOT NULL DEFAULT '',   -- host:port for provider=external
+    upstream_secret TEXT NOT NULL DEFAULT '',
+    -- Import password for distributed PKCS#12 bundles. Applies to every issued
+    -- client certificate; changing it affects all subsequent downloads.
+    p12_password    TEXT NOT NULL DEFAULT ''
+);
+INSERT OR IGNORE INTO dot1x_config (id) VALUES (1);
+
+-- Optional per-SSID overrides of provider/method/upstream. A NULL column
+-- inherits dot1x_config.
+CREATE TABLE IF NOT EXISTS dot1x_ssid (
+    ssid            TEXT PRIMARY KEY,
+    provider        TEXT,
+    method          TEXT,
+    upstream_addr   TEXT,
+    upstream_secret TEXT
+);
+
+-- Built-in EAP credentials. `nt_hash` is MD4(UTF-16LE(password)) used by
+-- PEAPv0/MSCHAPv2; `allow_tls` marks identities permitted to use EAP-TLS.
+CREATE TABLE IF NOT EXISTS eap_users (
+    username   TEXT PRIMARY KEY,
+    nt_hash    BLOB,
+    allow_tls  INTEGER NOT NULL DEFAULT 0,
+    enabled    INTEGER NOT NULL DEFAULT 1,
+    note       TEXT NOT NULL DEFAULT '',
+    updated_at INTEGER NOT NULL DEFAULT 0
+);
+
+-- Certificates issued by the local 802.1X CA. Private keys are stored with the
+-- record so an administrator can download them again; the CA itself lives on
+-- disk under certs/eap/.
+CREATE TABLE IF NOT EXISTS eap_certs (
+    serial     TEXT PRIMARY KEY,
+    username   TEXT NOT NULL,
+    email      TEXT NOT NULL DEFAULT '',
+    kind       TEXT NOT NULL,          -- client | server
+    cert_pem   TEXT NOT NULL,
+    key_pem    TEXT NOT NULL,
+    fingerprint TEXT NOT NULL DEFAULT '', -- SHA-256 of the leaf DER
+    note       TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    revoked_at INTEGER
+);
+
+-- Share links for certificate distribution. Only the hashes of the URL token,
+-- access PIN and download session are stored.
+CREATE TABLE IF NOT EXISTS cert_shares (
+    id                 TEXT PRIMARY KEY,
+    serial             TEXT NOT NULL,
+    token_hash         TEXT NOT NULL UNIQUE,
+    mode               TEXT NOT NULL,          -- present | remote
+    pin_hash           TEXT NOT NULL DEFAULT '',
+    pin_salt           TEXT NOT NULL DEFAULT '',
+    attempts           INTEGER NOT NULL DEFAULT 0,
+    max_attempts       INTEGER NOT NULL DEFAULT 5,
+    expires_at         INTEGER NOT NULL,
+    created_at         INTEGER NOT NULL,
+    revoked            INTEGER NOT NULL DEFAULT 0,
+    downloads          INTEGER NOT NULL DEFAULT 0,
+    last_download_at   INTEGER,
+    session_hash       TEXT NOT NULL DEFAULT '',
+    session_expires_at INTEGER NOT NULL DEFAULT 0
+);
+
+-- One certificate per leaf fingerprint; rows written before fingerprinting
+-- existed keep an empty value and are exempt from the unique index.
+CREATE UNIQUE INDEX IF NOT EXISTS eap_certs_fingerprint
+    ON eap_certs(fingerprint) WHERE fingerprint <> '';
+CREATE INDEX IF NOT EXISTS cert_shares_serial ON cert_shares(serial);
+
 CREATE TABLE IF NOT EXISTS firmware_upgrades (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
     wmac        BLOB NOT NULL,             -- target WTP MAC (6 raw bytes)
@@ -120,9 +204,12 @@ CREATE TABLE IF NOT EXISTS ap_leases (
 -- Per-radio WLAN configuration pushed to a WTP (AC -> WTP forward direction).
 -- Keyed by (mac, radio_id, wlan_id); the 2.4G and 5G radios carry independent
 -- SSID/security settings. The security policy keeps its two orthogonal
--- dimensions in separate columns: `akm` ("open" | "psk" | "psk-sae" | "sae")
--- and `cipher` (1 TKIP / 2 AES / 3 TKIP+AES). `psk` holds the WPA passphrase
--- (8..63 chars) for a secured akm; `pmf` is the 802.11w policy.
+-- dimensions in separate columns: `akm` ("open" | "psk" | "psk-sae" | "sae" |
+-- "dot1x" | "ft-dot1x") and `cipher` (1 TKIP / 2 AES / 3 TKIP+AES). `psk`
+-- holds the WPA passphrase (8..63 chars) for a PSK akm; `pmf` is the 802.11w
+-- policy. The `radius_*` columns describe the endpoint of an enterprise akm:
+-- source "builtin" resolves through `dot1x_config` at push time, "external"
+-- uses the stored endpoint (secret masked in the API).
 CREATE TABLE IF NOT EXISTS radio_wlans (
     mac      BLOB NOT NULL,                -- owning WTP MAC (6 raw bytes)
     radio_id INTEGER NOT NULL,
@@ -132,6 +219,12 @@ CREATE TABLE IF NOT EXISTS radio_wlans (
     cipher   INTEGER NOT NULL DEFAULT 2,
     pmf      TEXT NOT NULL DEFAULT 'disabled',
     psk      TEXT,
+    radius_source TEXT NOT NULL DEFAULT 'external',
+    auth_server   TEXT NOT NULL DEFAULT '',
+    auth_port     INTEGER NOT NULL DEFAULT 1812,
+    acct_server   TEXT NOT NULL DEFAULT '',
+    acct_port     INTEGER NOT NULL DEFAULT 0,
+    radius_secret TEXT,
     -- H3C 0xfde8 record fields: wlan_enable (record slot up), isolate,
     -- broadcast (SSID visible when 1), client_count limit, vlan_id, cipher
     -- (1 TKIP / 2 AES / 3 TKIP+AES) and rekey_period.
@@ -166,6 +259,12 @@ CREATE TABLE IF NOT EXISTS global_wlan (
     cipher       INTEGER NOT NULL DEFAULT 2,
     pmf          TEXT NOT NULL DEFAULT 'disabled',
     psk          TEXT,
+    radius_source TEXT NOT NULL DEFAULT 'external',
+    auth_server   TEXT NOT NULL DEFAULT '',
+    auth_port     INTEGER NOT NULL DEFAULT 1812,
+    acct_server   TEXT NOT NULL DEFAULT '',
+    acct_port     INTEGER NOT NULL DEFAULT 0,
+    radius_secret TEXT,
     wlan_enable  INTEGER NOT NULL DEFAULT 1,
     isolate      INTEGER NOT NULL DEFAULT 0,
     broadcast    INTEGER NOT NULL DEFAULT 1,
@@ -229,8 +328,8 @@ INSERT OR IGNORE INTO global_radio (band,enable,channel,power,mode,bandwidth) VA
 INSERT OR IGNORE INTO global_wlan
     (band,wlan_id,ssid,akm,cipher,pmf,psk,wlan_enable,isolate,broadcast,
      client_count,vlan_id,rekey_period) VALUES
-    (1,1,'miniac','psk-sae',2,'disabled','person0finterest',1,0,1,0,0,0),
-    (2,1,'miniac','psk-sae',2,'disabled','person0finterest',1,0,1,0,0,0);
+    (1,1,'miniac','psk-sae',2,'capable','person0finterest',1,0,1,0,0,0),
+    (2,1,'miniac','psk-sae',2,'capable','person0finterest',1,0,1,0,0,0);
 "#;
 
 /// Capability registry layout. Keyed by (vendor, model, version) so data
@@ -314,6 +413,23 @@ impl Db {
             ],
         )
         .context("migrate radios h3c header")?;
+        // Certificates issued before e-mail, fingerprint and revocation support.
+        ensure_columns(
+            &conn,
+            "eap_certs",
+            &[
+                ("email", "TEXT NOT NULL DEFAULT ''"),
+                ("fingerprint", "TEXT NOT NULL DEFAULT ''"),
+                ("revoked_at", "INTEGER"),
+            ],
+        )
+        .context("migrate eap_certs")?;
+        ensure_columns(
+            &conn,
+            "dot1x_config",
+            &[("p12_password", "TEXT NOT NULL DEFAULT ''")],
+        )
+        .context("migrate dot1x_config")?;
         ensure_columns(
             &conn,
             "global_radio",
@@ -345,6 +461,12 @@ impl Db {
                 ("vlan_id", "INTEGER NOT NULL DEFAULT 0"),
                 ("cipher", "INTEGER NOT NULL DEFAULT 2"),
                 ("rekey_period", "INTEGER NOT NULL DEFAULT 0"),
+                ("radius_source", "TEXT NOT NULL DEFAULT 'external'"),
+                ("auth_server", "TEXT NOT NULL DEFAULT ''"),
+                ("auth_port", "INTEGER NOT NULL DEFAULT 1812"),
+                ("acct_server", "TEXT NOT NULL DEFAULT ''"),
+                ("acct_port", "INTEGER NOT NULL DEFAULT 0"),
+                ("radius_secret", "TEXT"),
             ],
         )
         .context("migrate radio_wlans h3c record")?;
@@ -358,6 +480,12 @@ impl Db {
             &[
                 ("akm", "TEXT NOT NULL DEFAULT 'open'"),
                 ("pmf", "TEXT NOT NULL DEFAULT 'disabled'"),
+                ("radius_source", "TEXT NOT NULL DEFAULT 'external'"),
+                ("auth_server", "TEXT NOT NULL DEFAULT ''"),
+                ("auth_port", "INTEGER NOT NULL DEFAULT 1812"),
+                ("acct_server", "TEXT NOT NULL DEFAULT ''"),
+                ("acct_port", "INTEGER NOT NULL DEFAULT 0"),
+                ("radius_secret", "TEXT"),
             ],
         )
         .context("migrate global_wlan security")?;
@@ -368,6 +496,18 @@ impl Db {
         // the embedded adaptation text, then a sanity check: required config
         // that has no reasonable default must exist or startup fails.
         conn.execute_batch(SEED).context("seed defaults")?;
+        // WPA3 combinations became invalid when the policy validation learned
+        // them; repair rows stored before that (the seed included) so a later
+        // save does not fail on a value the operator never edited.
+        conn.execute_batch(
+            "UPDATE global_wlan SET pmf='required' WHERE akm='sae' AND pmf='disabled';
+             UPDATE radio_wlans SET pmf='required' WHERE akm='sae' AND pmf='disabled';
+             UPDATE global_wlan SET pmf='capable' WHERE akm='psk-sae' AND pmf='disabled';
+             UPDATE radio_wlans SET pmf='capable' WHERE akm='psk-sae' AND pmf='disabled';
+             UPDATE global_wlan SET cipher=2 WHERE akm IN ('sae','psk-sae') AND cipher<>2;
+             UPDATE radio_wlans SET cipher=2 WHERE akm IN ('sae','psk-sae') AND cipher<>2;",
+        )
+        .context("normalize WPA3 policy rows")?;
         init_product_caps(&conn).context("import product capabilities")?;
         self.sanity_check(&conn)?;
         Ok(())

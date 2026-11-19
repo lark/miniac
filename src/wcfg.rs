@@ -14,7 +14,7 @@ use std::sync::Arc;
 use anyhow::Result;
 use rusqlite::{params, OptionalExtension};
 
-use crate::config::{Akm, Cipher, Pmf, SecurityPolicy};
+use crate::config::{Akm, Cipher, Pmf, RadiusPolicy, RadiusSource, SecurityPolicy};
 use crate::db::Db;
 use crate::device::Mac;
 use crate::radio::{H3cRadioHeader, RadioStore, RadioWlan};
@@ -202,47 +202,53 @@ impl WirelessConfigStore {
     pub fn list_global_wlans(&self, band: u8) -> Result<Vec<GlobalWlan>> {
         let conn = self.db.lock();
         let mut stmt = conn.prepare(
-            "SELECT band,wlan_id,ssid,akm,cipher,pmf,psk,wlan_enable,isolate,broadcast,
-                client_count,vlan_id,rekey_period
+            "SELECT band,wlan_id,ssid,akm,cipher,pmf,psk,
+                radius_source,auth_server,auth_port,acct_server,acct_port,radius_secret,
+                wlan_enable,isolate,broadcast,client_count,vlan_id,rekey_period
              FROM global_wlan WHERE band=?1 ORDER BY wlan_id",
         )?;
-        let rows = stmt.query_map(params![band], |r| {
-            let akm: String = r.get(3)?;
-            let cipher: i64 = r.get(4)?;
-            let pmf: String = r.get(5)?;
-            Ok(GlobalWlan {
-                band: r.get::<_, i64>(0)? as u8,
-                wlan_id: r.get::<_, i64>(1)? as u8,
-                ssid: r.get(2)?,
-                security: SecurityPolicy {
-                    akm: Akm::from_str(&akm).unwrap_or_default(),
-                    cipher: Cipher::from_wire(cipher as u32).unwrap_or_default(),
-                    psk: r.get(6)?,
-                    pmf: Pmf::from_str(&pmf).unwrap_or_default(),
-                },
-                wlan_enable: r.get::<_, i64>(7)? != 0,
-                isolate: r.get::<_, i64>(8)? != 0,
-                broadcast: r.get::<_, i64>(9)? != 0,
-                client_count: r.get::<_, i64>(10)? as u32,
-                vlan_id: r.get::<_, i64>(11)? as u32,
-                rekey_period: r.get::<_, i64>(12)? as u32,
-            })
-        })?;
+        let rows = stmt.query_map(params![band], row_global_wlan)?;
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    /// One global WLAN template, used to inherit a stored RADIUS secret on an
+    /// edit that sends the mask instead of the value.
+    pub fn get_global_wlan(&self, band: u8, wlan_id: u8) -> Result<Option<GlobalWlan>> {
+        let conn = self.db.lock();
+        let w = conn
+            .query_row(
+                "SELECT band,wlan_id,ssid,akm,cipher,pmf,psk,
+                    radius_source,auth_server,auth_port,acct_server,acct_port,radius_secret,
+                    wlan_enable,isolate,broadcast,client_count,vlan_id,rekey_period
+                 FROM global_wlan WHERE band=?1 AND wlan_id=?2",
+                params![band, wlan_id],
+                row_global_wlan,
+            )
+            .optional()?;
+        Ok(w)
     }
 
     pub fn set_global_wlan(&self, w: &GlobalWlan) -> Result<()> {
         if Band::from_radio_id(w.band).is_none() {
             anyhow::bail!("invalid band {}", w.band);
         }
+        // Model invariants only; whether the fleet's APs can express the policy
+        // is a capability decision made at the management boundary.
+        w.security.validate()?;
         let conn = self.db.lock();
         conn.execute(
-            "INSERT INTO global_wlan (band,wlan_id,ssid,akm,cipher,pmf,psk,wlan_enable,isolate,
-                broadcast,client_count,vlan_id,rekey_period)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)
+            "INSERT INTO global_wlan (band,wlan_id,ssid,akm,cipher,pmf,psk,
+                radius_source,auth_server,auth_port,acct_server,acct_port,radius_secret,
+                wlan_enable,isolate,broadcast,client_count,vlan_id,rekey_period)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,
+                ?19)
              ON CONFLICT(band,wlan_id) DO UPDATE SET ssid=excluded.ssid,
                 akm=excluded.akm, cipher=excluded.cipher, pmf=excluded.pmf,
                 psk=excluded.psk,
+                radius_source=excluded.radius_source,
+                auth_server=excluded.auth_server, auth_port=excluded.auth_port,
+                acct_server=excluded.acct_server, acct_port=excluded.acct_port,
+                radius_secret=excluded.radius_secret,
                 wlan_enable=excluded.wlan_enable, isolate=excluded.isolate,
                 broadcast=excluded.broadcast, client_count=excluded.client_count,
                 vlan_id=excluded.vlan_id, rekey_period=excluded.rekey_period",
@@ -254,6 +260,16 @@ impl WirelessConfigStore {
                 w.security.cipher.wire() as i64,
                 w.security.pmf.as_str(),
                 w.security.psk,
+                w.security
+                    .radius
+                    .as_ref()
+                    .map(|r| r.source.as_str())
+                    .unwrap_or("external"),
+                w.security.radius.as_ref().map(|r| r.auth_server.clone()).unwrap_or_default(),
+                w.security.radius.as_ref().map(|r| r.auth_port).unwrap_or(1812) as i64,
+                w.security.radius.as_ref().map(|r| r.acct_server.clone()).unwrap_or_default(),
+                w.security.radius.as_ref().map(|r| r.acct_port).unwrap_or(0) as i64,
+                w.security.radius.as_ref().and_then(|r| r.secret.clone()),
                 i64::from(w.wlan_enable),
                 i64::from(w.isolate),
                 i64::from(w.broadcast),
@@ -540,6 +556,61 @@ impl WirelessConfigStore {
         }
         Ok(macs.to_vec())
     }
+
+    /// Mark every WTP whose materialized WLANs use the built-in RADIUS source
+    /// as pending, so a shared-secret or listen-port change reaches the APs on
+    /// their next configuration push. Returns the number of WTPs marked.
+    pub fn mark_builtin_radius_pending(&self) -> Result<usize> {
+        let conn = self.db.lock();
+        Ok(conn.execute(
+            "INSERT INTO cfg_pending (mac,marked_at)
+             SELECT DISTINCT mac,?1 FROM radio_wlans
+             WHERE radius_source=?2 AND akm IN ('dot1x','ft-dot1x')
+             ON CONFLICT(mac) DO UPDATE SET marked_at=excluded.marked_at",
+            params![now_unix(), RadiusSource::Builtin.as_str()],
+        )?)
+    }
+}
+
+/// Map one `global_wlan` row (column order shared by the list and get queries).
+fn row_global_wlan(r: &rusqlite::Row) -> rusqlite::Result<GlobalWlan> {
+    let akm: String = r.get(3)?;
+    let cipher: i64 = r.get(4)?;
+    let pmf: String = r.get(5)?;
+    let radius_source: String = r.get(7)?;
+    let auth_server: String = r.get(8)?;
+    let auth_port: i64 = r.get(9)?;
+    let acct_server: String = r.get(10)?;
+    let acct_port: i64 = r.get(11)?;
+    let radius_secret: Option<String> = r.get(12)?;
+    let radius = Akm::from_str(&akm)
+        .filter(|a| a.is_enterprise())
+        .map(|_| RadiusPolicy {
+            source: RadiusSource::from_str(&radius_source).unwrap_or_default(),
+            auth_server,
+            auth_port: auth_port as u16,
+            acct_server,
+            acct_port: acct_port as u16,
+            secret: radius_secret,
+        });
+    Ok(GlobalWlan {
+        band: r.get::<_, i64>(0)? as u8,
+        wlan_id: r.get::<_, i64>(1)? as u8,
+        ssid: r.get(2)?,
+        security: SecurityPolicy {
+            akm: Akm::from_str(&akm).unwrap_or_default(),
+            cipher: Cipher::from_wire(cipher as u32).unwrap_or_default(),
+            psk: r.get(6)?,
+            pmf: Pmf::from_str(&pmf).unwrap_or_default(),
+            radius,
+        },
+        wlan_enable: r.get::<_, i64>(13)? != 0,
+        isolate: r.get::<_, i64>(14)? != 0,
+        broadcast: r.get::<_, i64>(15)? != 0,
+        client_count: r.get::<_, i64>(16)? as u32,
+        vlan_id: r.get::<_, i64>(17)? as u32,
+        rekey_period: r.get::<_, i64>(18)? as u32,
+    })
 }
 
 #[cfg(test)]
@@ -566,6 +637,7 @@ mod tests {
                 akm: Akm::Psk,
                 cipher: Cipher::Ccmp,
                 psk: Some("passphrase0".into()),
+                radius: None,
                 pmf: Pmf::Disabled,
             },
             wlan_enable: true,
@@ -691,6 +763,59 @@ mod tests {
         // it verbatim (0 = AUTO on both bands).
         assert_eq!(w.effective_radio(mac(1), 1).unwrap().channel, 0);
         assert_eq!(w.effective_radio(mac(1), 2).unwrap().channel, 0);
+    }
+
+    #[test]
+    fn enterprise_wlan_roundtrip_and_builtin_radius_pending() {
+        let (_db, w, r) = store();
+        let mut g = gw(1, 1, "corp");
+        g.security.akm = Akm::Dot1x;
+        g.security.psk = None;
+        g.security.pmf = Pmf::Capable;
+        g.security.radius = Some(RadiusPolicy {
+            source: RadiusSource::Builtin,
+            ..RadiusPolicy::default()
+        });
+        w.set_global_wlan(&g).unwrap();
+        let listed = w.list_global_wlans(1).unwrap();
+        assert_eq!(listed[0].security, g.security);
+        assert_eq!(
+            listed[0].security.radius.as_ref().unwrap().source,
+            RadiusSource::Builtin
+        );
+
+        w.materialize_all(&r, &[mac(1)]).unwrap();
+        // The materialized row carries the enterprise policy too.
+        let rw = r.get_wlan(mac(1), 1, 1).unwrap().unwrap();
+        assert_eq!(rw.security.akm, Akm::Dot1x);
+        assert!(rw.security.radius.is_some());
+        // A shared-secret rotation queues exactly this WTP.
+        w.clear_pending(mac(1)).unwrap();
+        assert_eq!(w.mark_builtin_radius_pending().unwrap(), 1);
+        assert!(w.is_pending(mac(1)).unwrap());
+    }
+
+    #[test]
+    fn enterprise_policy_requires_radius_and_no_psk() {
+        let (_db, w, _r) = store();
+        let mut g = gw(1, 1, "corp");
+        g.security.akm = Akm::Dot1x;
+        g.security.psk = None;
+        g.security.pmf = Pmf::Capable;
+        // No RADIUS policy: rejected at the store boundary.
+        assert!(w.set_global_wlan(&g).is_err());
+        g.security.radius = Some(RadiusPolicy {
+            source: RadiusSource::External,
+            auth_server: "10.0.0.9".into(),
+            auth_port: 1812,
+            acct_server: String::new(),
+            acct_port: 0,
+            secret: Some("s3cret".into()),
+        });
+        w.set_global_wlan(&g).unwrap();
+        // A passphrase cannot ride an 802.1X policy.
+        g.security.psk = Some("passphrase0".into());
+        assert!(w.set_global_wlan(&g).is_err());
     }
 
     #[test]

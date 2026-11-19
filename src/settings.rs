@@ -266,34 +266,27 @@ pub struct WebSettings {
 }
 
 impl WebSettings {
-    /// Security warnings raised at startup for non-default exposure.
-    pub fn warnings(&self) -> Vec<String> {
-        let mut out = Vec::new();
+    /// Enforce the management-plane boundary before any listener starts:
+    /// plaintext HTTP stays on loopback, and anything reachable off-box needs
+    /// credentials. Refusing to start is safer than a warning nobody reads.
+    pub fn validate(&self) -> anyhow::Result<()> {
         if !self.http.is_loopback() {
-            if self.auth.is_some() {
-                out.push(format!(
-                    "web UI on http://{} sends session cookies and login credentials in plaintext; \
-                     enable HTTPS or keep it on 127.0.0.1",
-                    self.http
-                ));
-            } else {
-                out.push(format!(
-                    "web UI on http://{} is reachable beyond loopback and has no authentication; \
-                     keep it on 127.0.0.1 or firewall the port",
-                    self.http
-                ));
-            }
+            bail!(
+                "[web] http {} is not loopback: plaintext management is restricted to \
+                 127.0.0.1/::1, use [web] https_* for remote access",
+                self.http
+            );
         }
         if let Some(https) = &self.https {
             if !https.is_loopback() && self.auth.is_none() {
-                out.push(format!(
-                    "web UI on https://{} is reachable beyond loopback and has no authentication; \
-                     keep it on 127.0.0.1 or firewall the port",
+                bail!(
+                    "[web] https {} is reachable beyond loopback but \
+                     [web] auth_user/auth_password are not configured",
                     https
-                ));
+                );
             }
         }
-        out
+        Ok(())
     }
 }
 
@@ -551,6 +544,7 @@ fn merge(cli: Cli, ini: Option<Ini>) -> Result<Settings> {
         auth,
         session_ttl_minutes,
     };
+    web.validate()?;
 
     let h3c = H3cSettings {
         ofdma: parse_opt_u32(get("h3c", "ofdma"))?.unwrap_or(0),
@@ -855,7 +849,7 @@ ofdma = 7
         let cli = Cli {
             allow: Some(vec![Cidr::parse("192.0.2.0/24").unwrap()]),
             binds: vec!["127.0.0.1".to_string()],
-            http: Some(":9999".to_string()),
+            http: Some("127.0.0.1:9999".to_string()),
             ..Cli::default()
         };
         let settings = merge(cli, Some(parse_ini(text))).unwrap();
@@ -871,34 +865,6 @@ ofdma = 7
         let s = Stage1Settings::defaults((Ipv4Addr::new(192, 168, 0, 0), 24));
         assert_eq!(s.netmask(), Ipv4Addr::new(255, 255, 255, 0));
         assert_eq!(s.pool_start, Ipv4Addr::new(192, 168, 0, 50));
-    }
-
-    #[test]
-    fn exposure_warning_only_off_loopback() {
-        let safe = WebSettings {
-            http: ListenAddr {
-                addr: IpAddr::V4(Ipv4Addr::LOCALHOST),
-                port: 8246,
-            },
-            https: None,
-            https_cert: None,
-            https_key: None,
-            auth: None,
-            session_ttl_minutes: 480,
-        };
-        assert!(safe.warnings().is_empty());
-        let risky = WebSettings {
-            http: ListenAddr {
-                addr: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-                port: 8246,
-            },
-            https: None,
-            https_cert: None,
-            https_key: None,
-            auth: None,
-            session_ttl_minutes: 480,
-        };
-        assert_eq!(risky.warnings().len(), 1);
     }
 
     #[test]
@@ -924,29 +890,51 @@ ofdma = 7
     }
 
     #[test]
-    fn auth_suppresses_no_auth_warning_but_flags_plaintext() {
+    fn web_boundary_requires_loopback_and_auth() {
         let mut settings = WebSettings {
             http: ListenAddr {
-                addr: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+                addr: IpAddr::V4(Ipv4Addr::LOCALHOST),
                 port: 8246,
             },
             https: None,
             https_cert: None,
             https_key: None,
-            auth: Some(WebAuth {
-                user: "admin".into(),
-                password: "s3cret".into(),
-            }),
+            auth: None,
             session_ttl_minutes: 480,
         };
-        let warnings = settings.warnings();
-        assert_eq!(warnings.len(), 1);
-        assert!(warnings[0].contains("plaintext"));
+        assert!(settings.validate().is_ok());
 
-        settings.http = ListenAddr {
-            addr: IpAddr::V4(Ipv4Addr::LOCALHOST),
-            port: 8246,
-        };
-        assert!(settings.warnings().is_empty());
+        // Plaintext never leaves loopback, even when credentials exist.
+        settings.http.addr = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
+        assert!(settings.validate().is_err());
+        settings.http.addr = IpAddr::V4(Ipv4Addr::LOCALHOST);
+
+        // HTTPS may face the network only with authentication configured.
+        settings.https = Some(ListenAddr {
+            addr: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            port: 8443,
+        });
+        assert!(settings.validate().is_err());
+        settings.auth = Some(WebAuth {
+            user: "admin".into(),
+            password: "s3cret".into(),
+        });
+        assert!(settings.validate().is_ok());
+
+        // A loopback HTTPS listener needs no credentials.
+        settings.auth = None;
+        settings.https.as_mut().unwrap().addr = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        assert!(settings.validate().is_ok());
+    }
+
+    #[test]
+    fn merge_enforces_web_boundary_rules() {
+        let ini = parse_ini("[web]\nhttps_addr = 0.0.0.0\n");
+        assert!(merge(Cli::default(), Some(ini)).is_err());
+
+        let ini = parse_ini(
+            "[web]\nhttps_addr = 0.0.0.0\nauth_user = admin\nauth_password = s3cret\n",
+        );
+        assert!(merge(Cli::default(), Some(ini)).is_ok());
     }
 }

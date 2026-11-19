@@ -211,11 +211,16 @@ fn rsn_ie(policy: &SecurityPolicy) -> Option<Vec<u8>> {
     for cipher in pairwise {
         v.extend_from_slice(&[0x00, 0x0f, 0xac, *cipher]);
     }
+    // Standard suite selectors 1 (802.1X) and 3 (FT-802.1X). The AC
+    // capability gate keeps enterprise WLANs off this AP until the FIT
+    // behaviour is calibrated.
     let akm: &[u8] = match policy.akm {
         Akm::Open => &[],
         Akm::Psk => &[2],
         Akm::PskSae => &[2, 8],
         Akm::Sae => &[8],
+        Akm::Dot1x => &[1],
+        Akm::FtDot1x => &[1, 3],
     };
     v.push(akm.len() as u8);
     for suite in akm {
@@ -610,6 +615,7 @@ mod tests {
             akm: Akm::Psk,
             cipher: Cipher::Ccmp,
             psk: Some("secret123".to_string()),
+            radius: None,
             pmf: Pmf::Capable,
         };
         let msg = wlan_config_update_request(10, &wlan);
@@ -646,6 +652,7 @@ mod tests {
             akm: Akm::Psk,
             cipher: Cipher::Ccmp,
             psk: Some("p".repeat(64)),
+            radius: None,
             pmf: Pmf::Disabled,
         };
         let body = encode_add_wlan(&wlan);

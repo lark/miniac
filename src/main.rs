@@ -192,6 +192,12 @@ async fn main() -> Result<()> {
     let radios = Arc::new(radio::RadioStore::new(db.clone()));
     let stations = Arc::new(station::StationStore::new(db.clone()));
     let profiles = Arc::new(security::ProfileStore::new(db.clone())); // 802.1X / RSN policy store
+    let dot1x = Arc::new(security::creds::Dot1xStore::new(db.clone())); // 802.1X RADIUS config + EAP users
+    let certs = Arc::new(security::certs::CertStore::new(
+        db.clone(),
+        security::certs::CertStore::default_dir(),
+    )); // 802.1X CA and issued certificates
+    let shares = Arc::new(security::shares::ShareStore::new(db.clone())); // certificate share links
     let fw = Arc::new(firmware::FirmwareStore::with_root(db.clone(), "firmware")); // image catalog + upgrade audit
     std::fs::create_dir_all("firmware")?;
     let fw_policy = Arc::new(firmware::FirmwarePolicy::new(db.clone())?); // join-time upgrade switch (default off)
@@ -204,17 +210,16 @@ async fn main() -> Result<()> {
     logx::system("persistence initialized (miniac.db)".to_string());
 
     // M7: web management plane (REST + embedded frontend), shared store handles.
-    // Defaults to loopback HTTP; HTTPS starts only when configured. A non-loopback
-    // bind has no authentication, so it is announced loudly at startup.
-    for warning in settings.web.warnings() {
-        warn!("[!] {warning}");
-        logx::system(warning);
-    }
+    // Defaults to loopback HTTP; HTTPS starts only when configured and is the
+    // only listener allowed beyond loopback (enforced in settings validation).
     let web_state = std::sync::Arc::new(web::AppData::new(
         devices.clone(),
         radios.clone(),
         stations.clone(),
         profiles.clone(),
+        dot1x.clone(),
+        certs.clone(),
+        shares,
         fw.clone(),
         fw_policy.clone(),
         upgrade_reg.clone(),
@@ -228,6 +233,19 @@ async fn main() -> Result<()> {
         tokio::spawn(async move {
             if let Err(e) = web::serve(web_state, web_settings).await {
                 error!("web server: {e}");
+            }
+        });
+    }
+
+    // M9: 802.1X authenticator. The AC answers its WTPs' RADIUS requests
+    // (built-in PEAP/EAP-TLS or a proxy to an external RADIUS server). The
+    // listener only starts when `dot1x_config.enabled` is set.
+    {
+        let dot1x = dot1x.clone();
+        let certs = certs.clone();
+        tokio::spawn(async move {
+            if let Err(e) = security::server::serve(dot1x, certs).await {
+                error!("802.1X RADIUS server: {e}");
             }
         });
     }

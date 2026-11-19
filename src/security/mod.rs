@@ -7,7 +7,7 @@
 //! 5416 (802.11 bindings) and IEEE 802.11i / RFC 3748; all multi-byte values
 //! are big-endian.
 
-#![allow(dead_code)] // protocol models; wired as WLAN/RADIUS handling lands
+#![allow(dead_code)] // protocol model surface; not every constant is consumed yet
 
 use std::sync::Arc;
 
@@ -15,6 +15,16 @@ use anyhow::{anyhow, Result};
 use rusqlite::{params, OptionalExtension};
 
 use crate::db::Db;
+
+pub mod certs;
+pub mod creds;
+pub mod eap;
+pub mod mschap;
+pub mod proxy;
+pub mod radius;
+pub mod server;
+pub mod shares;
+pub mod tls;
 
 /// Default RSN OUI anchor used by all IEEE 802.11 cipher/AKM suites
 /// (`00:0f:ac`).
@@ -135,11 +145,13 @@ impl RsnInfo {
         if version != 1 {
             return Err(anyhow!("unsupported RSN version {}", version));
         }
-        let _group = &body[2..6];
-        let grp_id = _group[3];
+        let group_id = body[5];
         let pw_count = u16::from_be_bytes([body[6], body[7]]) as usize;
+        if pw_count != 1 {
+            return Err(anyhow!("only single-pairwise RSN supported"));
+        }
         let pair_start = 8;
-        let pair_bytes = pw_count.saturating_mul(4);
+        let pair_bytes = pw_count * 4;
         if body.len() < pair_start + pair_bytes + 2 {
             return Err(anyhow!("pairwise list truncated"));
         }
@@ -154,7 +166,7 @@ impl RsnInfo {
         let caps = u16::from_be_bytes([body[akm_start + 4], body[akm_start + 5]]);
 
         Ok(RsnInfo {
-            group: cipher_from_id(grp_id)?,
+            group: cipher_from_id(group_id)?,
             pairwise: cipher_from_id(pairwise_id)?,
             akm: akm_from_id(akm_id)?,
             caps: RsnCaps(caps),
@@ -197,7 +209,8 @@ pub enum EapCode {
     Failure = 4,
 }
 
-/// EAP method type byte within Request/Response packets.
+/// EAP method type byte within Request/Response packets (RFC 3748 §5; TLS and
+/// TTLS types from RFC 5216/RFC 5281, PEAP/MS-CHAPv2 from their drafts/RFC).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(unused)]
 pub enum EapMethod {
@@ -208,6 +221,12 @@ pub enum EapMethod {
     Otp = 5,
     Gtc = 6,
     Tls = 13,
+    /// EAP-TTLS, RFC 5281.
+    Ttls = 21,
+    /// Protected EAP (PEAPv0), RFC 4017 / draft-kamath-pppext-peapv0.
+    Peap = 25,
+    /// Microsoft CHAPv2, RFC 2759. Only seen inside a PEAP tunnel.
+    Mschapv2 = 26,
 }
 
 /// A single EAP packet: 4-byte header (code, id, length) plus, for
@@ -291,6 +310,11 @@ impl EapPkt {
         }
         let (method, data) = match code {
             EapCode::Request | EapCode::Response => {
+                // Without the type octet the packet is malformed, not just
+                // truncated: reject it before indexing past the header.
+                if len < 5 {
+                    return Err(anyhow!("EAP type missing"));
+                }
                 let m = match buf[4] {
                     1 => EapMethod::Identity,
                     2 => EapMethod::Notification,
@@ -299,6 +323,9 @@ impl EapPkt {
                     5 => EapMethod::Otp,
                     6 => EapMethod::Gtc,
                     13 => EapMethod::Tls,
+                    21 => EapMethod::Ttls,
+                    25 => EapMethod::Peap,
+                    26 => EapMethod::Mschapv2,
                     other => return Err(anyhow!("unsupported EAP type {}", other)),
                 };
                 (Some(m), buf[5..len].to_vec())
@@ -357,7 +384,9 @@ impl EapSession {
         }
     }
 
+    /// Advance to the next EAP identifier and keep the port in `Authenticating`.
     pub fn next_id(&mut self) -> u8 {
+        self.id = self.id.wrapping_add(1);
         self.state = transition(self.state, &EapPkt::request(self.id, self.method, vec![]));
         self.id
     }
@@ -506,6 +535,14 @@ mod tests {
         let enc = ok.encode();
         assert_eq!(enc.len(), 4);
         assert_eq!(EapPkt::decode(&enc).unwrap(), ok);
+    }
+
+    #[test]
+    fn eap_decode_rejects_missing_type() {
+        // Request/Response without the type octet must be an error, not a panic:
+        // this parser now runs on untrusted RADIUS traffic.
+        assert!(EapPkt::decode(&[1, 7, 0, 4]).is_err());
+        assert!(EapPkt::decode(&[2, 7, 0, 4]).is_err());
     }
 
     #[test]

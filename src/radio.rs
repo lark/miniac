@@ -14,7 +14,7 @@ use anyhow::Result;
 use dashmap::DashMap;
 use rusqlite::{params, OptionalExtension};
 
-use crate::config::{Akm, Cipher, Pmf, SecurityPolicy};
+use crate::config::{Akm, Cipher, Pmf, RadiusPolicy, RadiusSource, SecurityPolicy};
 use crate::db::Db;
 use crate::device::{mac_to_str, Mac};
 
@@ -286,11 +286,16 @@ impl RadioStore {
         let conn = self.db.lock();
         conn.execute(
             "INSERT INTO radio_wlans (mac,radio_id,wlan_id,ssid,akm,cipher,pmf,psk,
+                radius_source,auth_server,auth_port,acct_server,acct_port,radius_secret,
                 wlan_enable,isolate,broadcast,client_count,vlan_id,rekey_period)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20)
              ON CONFLICT(mac,radio_id,wlan_id) DO UPDATE SET
                 ssid=excluded.ssid, akm=excluded.akm, cipher=excluded.cipher,
                 pmf=excluded.pmf, psk=excluded.psk,
+                radius_source=excluded.radius_source,
+                auth_server=excluded.auth_server, auth_port=excluded.auth_port,
+                acct_server=excluded.acct_server, acct_port=excluded.acct_port,
+                radius_secret=excluded.radius_secret,
                 wlan_enable=excluded.wlan_enable, isolate=excluded.isolate,
                 broadcast=excluded.broadcast, client_count=excluded.client_count,
                 vlan_id=excluded.vlan_id, rekey_period=excluded.rekey_period",
@@ -303,6 +308,16 @@ impl RadioStore {
                 w.security.cipher.wire() as i64,
                 w.security.pmf.as_str(),
                 w.security.psk,
+                w.security
+                    .radius
+                    .as_ref()
+                    .map(|r| r.source.as_str())
+                    .unwrap_or("external"),
+                w.security.radius.as_ref().map(|r| r.auth_server.clone()).unwrap_or_default(),
+                w.security.radius.as_ref().map(|r| r.auth_port).unwrap_or(1812) as i64,
+                w.security.radius.as_ref().map(|r| r.acct_server.clone()).unwrap_or_default(),
+                w.security.radius.as_ref().map(|r| r.acct_port).unwrap_or(0) as i64,
+                w.security.radius.as_ref().and_then(|r| r.secret.clone()),
                 i64::from(w.wlan_enable),
                 i64::from(w.isolate),
                 i64::from(w.broadcast),
@@ -319,6 +334,7 @@ impl RadioStore {
         let conn = self.db.lock();
         let mut stmt = conn.prepare(
             "SELECT mac,radio_id,wlan_id,ssid,akm,cipher,pmf,psk,
+                radius_source,auth_server,auth_port,acct_server,acct_port,radius_secret,
                 wlan_enable,isolate,broadcast,client_count,vlan_id,rekey_period
              FROM radio_wlans WHERE mac=?1 ORDER BY radio_id, wlan_id",
         )?;
@@ -333,6 +349,7 @@ impl RadioStore {
         let conn = self.db.lock();
         let mut stmt = conn.prepare(
             "SELECT mac,radio_id,wlan_id,ssid,akm,cipher,pmf,psk,
+                radius_source,auth_server,auth_port,acct_server,acct_port,radius_secret,
                 wlan_enable,isolate,broadcast,client_count,vlan_id,rekey_period
              FROM radio_wlans WHERE mac=?1 AND wlan_enable != 0
              ORDER BY radio_id, wlan_id",
@@ -358,6 +375,7 @@ impl RadioStore {
         let w = conn
             .query_row(
                 "SELECT mac,radio_id,wlan_id,ssid,akm,cipher,pmf,psk,
+                    radius_source,auth_server,auth_port,acct_server,acct_port,radius_secret,
                     wlan_enable,isolate,broadcast,client_count,vlan_id,rekey_period
                  FROM radio_wlans
                  WHERE mac=?1 AND radio_id=?2 AND wlan_id=?3",
@@ -457,6 +475,22 @@ fn row_wlan(r: &rusqlite::Row) -> rusqlite::Result<RadioWlan> {
     let akm: String = r.get(4)?;
     let cipher: i64 = r.get(5)?;
     let pmf: String = r.get(6)?;
+    let radius_source: String = r.get(8)?;
+    let auth_server: String = r.get(9)?;
+    let auth_port: i64 = r.get(10)?;
+    let acct_server: String = r.get(11)?;
+    let acct_port: i64 = r.get(12)?;
+    let radius_secret: Option<String> = r.get(13)?;
+    let radius = Akm::from_str(&akm)
+        .filter(|a| a.is_enterprise())
+        .map(|_| RadiusPolicy {
+            source: RadiusSource::from_str(&radius_source).unwrap_or_default(),
+            auth_server,
+            auth_port: auth_port as u16,
+            acct_server,
+            acct_port: acct_port as u16,
+            secret: radius_secret,
+        });
     Ok(RadioWlan {
         mac: mac
             .try_into()
@@ -469,13 +503,14 @@ fn row_wlan(r: &rusqlite::Row) -> rusqlite::Result<RadioWlan> {
             cipher: Cipher::from_wire(cipher as u32).unwrap_or_default(),
             psk: r.get(7)?,
             pmf: Pmf::from_str(&pmf).unwrap_or_default(),
+            radius,
         },
-        wlan_enable: r.get::<_, i64>(8)? != 0,
-        isolate: r.get::<_, i64>(9)? != 0,
-        broadcast: r.get::<_, i64>(10)? != 0,
-        client_count: r.get::<_, i64>(11)? as u32,
-        vlan_id: r.get::<_, i64>(12)? as u32,
-        rekey_period: r.get::<_, i64>(13)? as u32,
+        wlan_enable: r.get::<_, i64>(14)? != 0,
+        isolate: r.get::<_, i64>(15)? != 0,
+        broadcast: r.get::<_, i64>(16)? != 0,
+        client_count: r.get::<_, i64>(17)? as u32,
+        vlan_id: r.get::<_, i64>(18)? as u32,
+        rekey_period: r.get::<_, i64>(19)? as u32,
     })
 }
 
@@ -523,6 +558,7 @@ mod tests {
                 akm: Akm::PskSae,
                 cipher: Cipher::Ccmp,
                 psk: Some("person0finterest".into()),
+                radius: None,
                 pmf: Pmf::Disabled,
             },
             ..RadioWlan::default()
@@ -537,6 +573,7 @@ mod tests {
                 akm: Akm::Sae,
                 cipher: Cipher::Ccmp,
                 psk: Some("person0finterest".into()),
+                radius: None,
                 pmf: Pmf::Required,
             },
             ..RadioWlan::default()

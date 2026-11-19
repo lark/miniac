@@ -7,6 +7,8 @@
 //! their own (MAC-as-`[u8;6]`) types; handlers map results to lightweight
 //! `serde` DTOs here so no `Serialize` derive leaks into the data layer.
 
+mod dot1x_certs;
+
 use std::{
     collections::HashMap,
     ffi::CStr,
@@ -42,6 +44,9 @@ use crate::firmware::{FirmwarePolicy, FirmwareStore, UpgradeCmd, UpgradeRegistry
 use crate::logx;
 use crate::radio::{H3cRadioHeader, RadioStore, RadioWlan};
 use crate::security::ProfileStore;
+use crate::security::certs::CertStore;
+use crate::security::shares::ShareStore;
+use crate::security::creds::{Dot1xConfig, Dot1xStore, EapKind, Provider, SsidOverride};
 use crate::settings::{ListenAddr, WebSettings};
 use crate::station::StationStore;
 use crate::wcfg::{ApOverride, Band, GlobalRadio, GlobalWlan, WifiVlan, WirelessConfigStore};
@@ -54,6 +59,12 @@ pub struct AppData {
     pub radios: Arc<RadioStore>,
     pub stations: Arc<StationStore>,
     pub profiles: Arc<ProfileStore>,
+    /// 802.1X authenticator configuration and built-in EAP credentials.
+    pub dot1x: Arc<Dot1xStore>,
+    /// 802.1X certificate authority and issued certificates.
+    pub certs: Arc<CertStore>,
+    /// Certificate distribution links.
+    pub shares: Arc<ShareStore>,
     pub fw: Arc<FirmwareStore>,
     pub fw_policy: Arc<FirmwarePolicy>,
     pub upgrade: Arc<UpgradeRegistry>,
@@ -70,6 +81,9 @@ impl AppData {
         radios: Arc<RadioStore>,
         stations: Arc<StationStore>,
         profiles: Arc<ProfileStore>,
+        dot1x: Arc<Dot1xStore>,
+        certs: Arc<CertStore>,
+        shares: Arc<ShareStore>,
         fw: Arc<FirmwareStore>,
         fw_policy: Arc<FirmwarePolicy>,
         upgrade: Arc<UpgradeRegistry>,
@@ -83,6 +97,9 @@ impl AppData {
             radios,
             stations,
             profiles,
+            dot1x,
+            certs,
+            shares,
             fw,
             fw_policy,
             upgrade,
@@ -111,6 +128,13 @@ impl ApiError {
     fn bad_request(msg: impl Into<String>) -> Self {
         ApiError {
             status: StatusCode::BAD_REQUEST,
+            msg: msg.into(),
+        }
+    }
+
+    fn forbidden(msg: impl Into<String>) -> Self {
+        ApiError {
+            status: StatusCode::FORBIDDEN,
             msg: msg.into(),
         }
     }
@@ -156,6 +180,17 @@ fn router(state: Arc<AppData>) -> Router {
         )
         .route("/api/stations", get(list_stations))
         .route("/api/profiles", get(list_profiles).post(create_profile))
+        .route("/api/dot1x", get(get_dot1x).put(set_dot1x))
+        .route("/api/dot1x/users", get(list_eap_users).post(upsert_eap_user))
+        .route(
+            "/api/dot1x/users/{username}",
+            axum::routing::delete(delete_eap_user),
+        )
+        .route(
+            "/api/dot1x/ssids/{ssid}",
+            axum::routing::delete(delete_dot1x_ssid),
+        )
+        .route("/api/dot1x/ssids", get(list_dot1x_ssids).post(upsert_dot1x_ssid))
         // AP images are multi-megabyte; axum's 2 MiB default body limit rejects
         // them before the multipart parser sees a single field.
         .route(
@@ -198,55 +233,148 @@ fn router(state: Arc<AppData>) -> Router {
         .route("/api/wcfg/commit", post(commit_wcfg))
         .route("/api/wcfg/security/recommend", get(recommend_security))
         .route("/api/events", get(list_events))
+        .merge(dot1x_certs::admin_routes())
+        .merge(dot1x_certs::public_routes())
         .with_state(state)
+        .layer(middleware::from_fn(default_scheme))
 }
 
 const INDEX_HTML: &str = include_str!("static/index.html");
 
 /// Protect every route with a session cookie when credentials are configured.
 fn with_auth(app: Router, settings: &WebSettings) -> Router {
-    let Some(auth) = &settings.auth else {
-        return app;
+    let app = match &settings.auth {
+        Some(auth) => {
+            let state = Arc::new(AuthState::new(
+                &auth.user,
+                &auth.password,
+                Duration::from_secs(settings.session_ttl_minutes * 60),
+            ));
+            app.route("/login", get(login_page))
+                .route("/api/login", post(login_submit))
+                .route("/api/logout", post(logout))
+                .layer(Extension(state.clone()))
+                .layer(middleware::from_fn_with_state(state, require_session))
+        }
+        None => app,
     };
-    let state = Arc::new(AuthState::new(
-        &auth.user,
-        &auth.password,
-        Duration::from_secs(settings.session_ttl_minutes * 60),
-        settings.https.is_some(),
-    ));
-    app.route("/login", get(login_page))
-        .route("/api/login", post(login_submit))
-        .route("/api/logout", post(logout))
-        .layer(Extension(state.clone()))
-        .layer(middleware::from_fn_with_state(state, require_session))
+    app.layer(middleware::from_fn(no_store))
+        .layer(middleware::from_fn(default_scheme))
+}
+
+/// External scheme of the request. The public HTTPS listener derives it from
+/// the connection; only the loopback listener honours `X-Forwarded-Proto`,
+/// which is where a same-host TLS terminator sits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Scheme {
+    Http,
+    Https,
+}
+
+impl Scheme {
+    fn external(self, headers: &HeaderMap) -> &'static str {
+        match self {
+            Scheme::Https => "https",
+            Scheme::Http => {
+                let https = headers
+                    .get("x-forwarded-proto")
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|v| v.eq_ignore_ascii_case("https"));
+                if https {
+                    "https"
+                } else {
+                    "http"
+                }
+            }
+        }
+    }
+
+    fn secure(self, headers: &HeaderMap) -> bool {
+        self.external(headers) == "https"
+    }
+}
+
+async fn default_scheme(mut req: Request, next: Next) -> Response {
+    if req.extensions().get::<Scheme>().is_none() {
+        req.extensions_mut().insert(Scheme::Http);
+    }
+    next.run(req).await
+}
+
+/// Management responses carry sessions and key material; keep them out of
+/// browser and proxy caches.
+async fn no_store(req: Request, next: Next) -> Response {
+    let mut res = next.run(req).await;
+    res.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    res
 }
 
 const SESSION_COOKIE: &str = "miniac_session";
+const LOGIN_MAX_FAILURES: u32 = 5;
+const LOGIN_LOCKOUT: Duration = Duration::from_secs(60);
 
 /// In-memory session table with absolute expiry. Sessions are intentionally not
-/// persisted: restarting the AC logs every browser out.
+/// persisted: restarting the AC logs every browser out. Consecutive failures
+/// lock the single admin account briefly; that also lets an attacker on the
+/// management network lock the operator out, an accepted trade-off for a
+/// single-account controller.
 struct AuthState {
     user: String,
     password: String,
     ttl: Duration,
-    secure_cookie: bool,
     sessions: Mutex<HashMap<String, Instant>>,
+    failures: Mutex<Failures>,
+}
+
+#[derive(Default)]
+struct Failures {
+    count: u32,
+    locked_until: Option<Instant>,
 }
 
 impl AuthState {
-    fn new(user: &str, password: &str, ttl: Duration, secure_cookie: bool) -> Self {
+    fn new(user: &str, password: &str, ttl: Duration) -> Self {
         AuthState {
             user: user.to_string(),
             password: password.to_string(),
             ttl,
-            secure_cookie,
             sessions: Mutex::new(HashMap::new()),
+            failures: Mutex::new(Failures::default()),
         }
     }
 
     fn check(&self, user: &str, password: &str) -> bool {
         constant_time_eq(user.as_bytes(), self.user.as_bytes())
             & constant_time_eq(password.as_bytes(), self.password.as_bytes())
+    }
+
+    /// True while the failure lockout is active; also clears it once expired.
+    fn locked(&self) -> bool {
+        let mut f = self.failures.lock().unwrap();
+        match f.locked_until {
+            Some(until) if until > Instant::now() => true,
+            Some(_) => {
+                f.locked_until = None;
+                f.count = 0;
+                false
+            }
+            None => false,
+        }
+    }
+
+    fn record_failure(&self) {
+        let mut f = self.failures.lock().unwrap();
+        f.count = f.count.saturating_add(1);
+        if f.count >= LOGIN_MAX_FAILURES {
+            f.locked_until = Some(Instant::now() + LOGIN_LOCKOUT);
+        }
+    }
+
+    fn record_success(&self) {
+        let mut f = self.failures.lock().unwrap();
+        f.count = 0;
+        f.locked_until = None;
     }
 
     /// Mint a token and drop sessions that already expired.
@@ -278,31 +406,31 @@ impl AuthState {
         self.sessions.lock().unwrap().remove(token);
     }
 
-    fn cookie(&self, token: &str) -> String {
+    fn cookie(&self, token: &str, secure: bool) -> String {
         format!(
             "{SESSION_COOKIE}={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age={}{}",
             self.ttl.as_secs(),
-            if self.secure_cookie { "; Secure" } else { "" }
+            if secure { "; Secure" } else { "" }
         )
     }
 
-    fn clear_cookie(&self) -> String {
+    fn clear_cookie(&self, secure: bool) -> String {
         format!(
             "{SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0{}",
-            if self.secure_cookie { "; Secure" } else { "" }
+            if secure { "; Secure" } else { "" }
         )
     }
 }
 
-/// Authenticate the request cookie; public endpoints are the login page and the
-/// login submission itself.
+/// Authenticate the request cookie; public endpoints are the login page, the
+/// login submission itself, and the share links handed to end users.
 async fn require_session(
     State(auth): State<Arc<AuthState>>,
     req: Request,
     next: Next,
 ) -> Response {
     let path = req.uri().path();
-    if path == "/login" || path == "/api/login" {
+    if path == "/login" || path == "/api/login" || path.starts_with("/api/share/") {
         return next.run(req).await;
     }
     let authorized = session_token(req.headers())
@@ -388,44 +516,64 @@ p.error { margin: 0 0 14px; padding: 8px 10px; border-radius: 8px;
 </html>
 "#;
 
-fn login_html(error: bool) -> String {
+fn login_html(message: Option<&str>) -> String {
     LOGIN_HTML.replace(
         "<!--error-->",
-        if error {
-            r#"<p class="error">Invalid username or password.</p>"#
-        } else {
-            ""
-        },
+        &message
+            .map(|m| format!(r#"<p class="error">{m}</p>"#))
+            .unwrap_or_default(),
     )
 }
 
 async fn login_page() -> Html<String> {
-    Html(login_html(false))
+    Html(login_html(None))
 }
 
 async fn login_submit(
     Extension(auth): Extension<Arc<AuthState>>,
+    Extension(scheme): Extension<Scheme>,
+    headers: HeaderMap,
     Form(form): Form<LoginForm>,
 ) -> Response {
-    if !auth.check(&form.username, &form.password) {
-        logx::admin("web login failed".to_string());
-        return (StatusCode::UNAUTHORIZED, Html(login_html(true))).into_response();
+    if auth.locked() {
+        logx::admin("web login rejected while locked out".to_string());
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Html(login_html(Some(
+                "Too many failed attempts. Try again later.",
+            ))),
+        )
+            .into_response();
     }
+    if !auth.check(&form.username, &form.password) {
+        auth.record_failure();
+        logx::admin("web login failed".to_string());
+        return (
+            StatusCode::UNAUTHORIZED,
+            Html(login_html(Some("Invalid username or password."))),
+        )
+            .into_response();
+    }
+    auth.record_success();
     let token = auth.create();
     let mut res = Redirect::to("/").into_response();
-    if let Ok(value) = HeaderValue::from_str(&auth.cookie(&token)) {
+    if let Ok(value) = HeaderValue::from_str(&auth.cookie(&token, scheme.secure(&headers))) {
         res.headers_mut().append(header::SET_COOKIE, value);
     }
     logx::admin(format!("web login succeeded for {}", form.username));
     res
 }
 
-async fn logout(Extension(auth): Extension<Arc<AuthState>>, headers: HeaderMap) -> Response {
+async fn logout(
+    Extension(auth): Extension<Arc<AuthState>>,
+    Extension(scheme): Extension<Scheme>,
+    headers: HeaderMap,
+) -> Response {
     if let Some(token) = session_token(&headers) {
         auth.remove(token);
     }
     let mut res = Redirect::to("/login").into_response();
-    if let Ok(value) = HeaderValue::from_str(&auth.clear_cookie()) {
+    if let Ok(value) = HeaderValue::from_str(&auth.clear_cookie(scheme.secure(&headers))) {
         res.headers_mut().append(header::SET_COOKIE, value);
     }
     res
@@ -1044,6 +1192,281 @@ async fn create_profile(
     }
 }
 
+/// Placeholder returned instead of long-lived secrets. A PUT carrying it keeps
+/// the stored value, so a form round-trip never pushes the secret through the
+/// browser again.
+const SECRET_MASK: &str = "********";
+
+fn masked(value: &str) -> String {
+    if value.is_empty() {
+        String::new()
+    } else {
+        SECRET_MASK.to_string()
+    }
+}
+
+#[derive(Serialize)]
+struct Dot1xDto {
+    enabled: bool,
+    listen_port: u16,
+    server_ip: String,
+    shared_secret: String,
+    provider: &'static str,
+    method: &'static str,
+    upstream_addr: String,
+    upstream_secret: String,
+    p12_password: String,
+}
+
+impl From<&Dot1xConfig> for Dot1xDto {
+    fn from(c: &Dot1xConfig) -> Self {
+        Dot1xDto {
+            enabled: c.enabled,
+            listen_port: c.listen_port,
+            server_ip: c.server_ip.clone(),
+            shared_secret: masked(&c.shared_secret),
+            provider: c.provider.as_str(),
+            method: c.method.as_str(),
+            upstream_addr: c.upstream_addr.clone(),
+            upstream_secret: masked(&c.upstream_secret),
+            p12_password: masked(&c.p12_password),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct Dot1xReq {
+    enabled: bool,
+    listen_port: Option<u16>,
+    server_ip: Option<String>,
+    shared_secret: Option<String>,
+    provider: Option<String>,
+    method: Option<String>,
+    upstream_addr: Option<String>,
+    upstream_secret: Option<String>,
+    /// Blank resets to the default import password.
+    p12_password: Option<String>,
+}
+
+async fn get_dot1x(State(st): State<Arc<AppData>>) -> Result<Json<Dot1xDto>, ApiError> {
+    Ok(Json(Dot1xDto::from(&st.dot1x.config()?)))
+}
+
+async fn set_dot1x(
+    State(st): State<Arc<AppData>>,
+    Json(req): Json<Dot1xReq>,
+) -> Result<Json<Dot1xDto>, ApiError> {
+    let mut cfg = st.dot1x.config()?;
+    cfg.enabled = req.enabled;
+    if let Some(v) = req.listen_port {
+        cfg.listen_port = v;
+    }
+    if let Some(v) = req.server_ip {
+        cfg.server_ip = v;
+    }
+    if let Some(v) = req.shared_secret {
+        if v != SECRET_MASK {
+            cfg.shared_secret = v;
+        }
+    }
+    if let Some(v) = req.provider {
+        cfg.provider = Provider::parse(&v)
+            .ok_or_else(|| ApiError::bad_request("provider must be builtin or external"))?;
+    }
+    if let Some(v) = req.method {
+        cfg.method =
+            EapKind::parse(&v).ok_or_else(|| ApiError::bad_request("method must be peap, ttls or tls"))?;
+    }
+    if let Some(v) = req.upstream_addr {
+        cfg.upstream_addr = v;
+    }
+    if let Some(v) = req.upstream_secret {
+        if v != SECRET_MASK {
+            cfg.upstream_secret = v;
+        }
+    }
+    if let Some(v) = req.p12_password {
+        let v = v.trim().to_string();
+        if v != SECRET_MASK {
+            if v.chars().count() > 64 {
+                return Err(ApiError::bad_request("p12_password is too long"));
+            }
+            cfg.p12_password = v;
+        }
+    }
+    if cfg.listen_port == 0 {
+        return Err(ApiError::bad_request("listen_port must be in 1..=65535"));
+    }
+    let server_ip = cfg.server_ip.trim();
+    if !server_ip.is_empty() && server_ip.parse::<std::net::IpAddr>().is_err() {
+        return Err(ApiError::bad_request(
+            "server_ip must be an IPv4 or IPv6 address",
+        ));
+    }
+    if cfg.enabled && cfg.shared_secret.is_empty() {
+        return Err(ApiError::bad_request(
+            "shared_secret is required when 802.1X is enabled",
+        ));
+    }
+    if matches!(cfg.provider, Provider::External) {
+        if cfg.upstream_addr.trim().parse::<std::net::SocketAddr>().is_err() {
+            return Err(ApiError::bad_request(
+                "upstream_addr must be an IP:port address",
+            ));
+        }
+        if cfg.upstream_secret.is_empty() {
+            return Err(ApiError::bad_request(
+                "upstream_secret is required for the external provider",
+            ));
+        }
+    }
+    st.dot1x.set_config(&cfg)?;
+    logx::system(format!(
+        "802.1X {} (provider {}, method {})",
+        if cfg.enabled { "enabled" } else { "disabled" },
+        cfg.provider.as_str(),
+        cfg.method.as_str()
+    ));
+    Ok(Json(Dot1xDto::from(&st.dot1x.config()?)))
+}
+
+#[derive(Serialize)]
+struct EapUserDto {
+    username: String,
+    allow_tls: bool,
+    enabled: bool,
+    note: String,
+    has_password: bool,
+}
+
+#[derive(Deserialize)]
+struct EapUserReq {
+    username: String,
+    password: Option<String>,
+    allow_tls: Option<bool>,
+    enabled: Option<bool>,
+    note: Option<String>,
+}
+
+async fn list_eap_users(
+    State(st): State<Arc<AppData>>,
+) -> Result<Json<Vec<EapUserDto>>, ApiError> {
+    let users = st.dot1x.list_users()?;
+    Ok(Json(
+        users
+            .into_iter()
+            .map(|u| EapUserDto {
+                username: u.username,
+                allow_tls: u.allow_tls,
+                enabled: u.enabled,
+                note: u.note,
+                has_password: u.nt_hash.is_some(),
+            })
+            .collect(),
+    ))
+}
+
+async fn upsert_eap_user(
+    State(st): State<Arc<AppData>>,
+    Json(req): Json<EapUserReq>,
+) -> Result<Json<Vec<EapUserDto>>, ApiError> {
+    if req.username.trim().is_empty() {
+        return Err(ApiError::bad_request("username is required"));
+    }
+    st.dot1x.upsert_user(
+        req.username.trim(),
+        req.password.as_deref(),
+        req.allow_tls.unwrap_or(false),
+        req.enabled.unwrap_or(true),
+        req.note.as_deref().unwrap_or(""),
+    )?;
+    list_eap_users(State(st)).await
+}
+
+async fn delete_eap_user(
+    State(st): State<Arc<AppData>>,
+    Path(username): Path<String>,
+) -> Result<Json<Vec<EapUserDto>>, ApiError> {
+    st.dot1x.delete_user(&username)?;
+    list_eap_users(State(st)).await
+}
+
+#[derive(Serialize)]
+struct Dot1xSsidDto {
+    ssid: String,
+    provider: Option<String>,
+    method: Option<String>,
+    upstream_addr: Option<String>,
+    upstream_secret: Option<String>,
+}
+
+impl From<SsidOverride> for Dot1xSsidDto {
+    fn from(o: SsidOverride) -> Self {
+        Dot1xSsidDto {
+            ssid: o.ssid,
+            provider: o.provider,
+            method: o.method,
+            upstream_addr: o.upstream_addr,
+            upstream_secret: o.upstream_secret.as_deref().map(masked),
+        }
+    }
+}
+
+async fn list_dot1x_ssids(
+    State(st): State<Arc<AppData>>,
+) -> Result<Json<Vec<Dot1xSsidDto>>, ApiError> {
+    Ok(Json(
+        st.dot1x
+            .list_ssids()?
+            .into_iter()
+            .map(Dot1xSsidDto::from)
+            .collect(),
+    ))
+}
+
+#[derive(Deserialize)]
+struct Dot1xSsidReq {
+    ssid: String,
+    provider: Option<String>,
+    method: Option<String>,
+    upstream_addr: Option<String>,
+    upstream_secret: Option<String>,
+}
+
+async fn upsert_dot1x_ssid(
+    State(st): State<Arc<AppData>>,
+    Json(req): Json<Dot1xSsidReq>,
+) -> Result<Json<Vec<Dot1xSsidDto>>, ApiError> {
+    if req.ssid.trim().is_empty() {
+        return Err(ApiError::bad_request("ssid is required"));
+    }
+    let ssid = req.ssid.trim().to_string();
+    // A round-tripped form sends the mask back; keep the stored secret then.
+    let upstream_secret = if req.upstream_secret.as_deref() == Some(SECRET_MASK) {
+        st.dot1x
+            .ssid_override(&ssid)?
+            .and_then(|o| o.upstream_secret)
+    } else {
+        req.upstream_secret
+    };
+    st.dot1x.upsert_ssid(&SsidOverride {
+        ssid,
+        provider: req.provider,
+        method: req.method,
+        upstream_addr: req.upstream_addr,
+        upstream_secret,
+    })?;
+    list_dot1x_ssids(State(st)).await
+}
+
+async fn delete_dot1x_ssid(
+    State(st): State<Arc<AppData>>,
+    Path(ssid): Path<String>,
+) -> Result<Json<Vec<Dot1xSsidDto>>, ApiError> {
+    st.dot1x.delete_ssid(&ssid)?;
+    list_dot1x_ssids(State(st)).await
+}
+
 #[derive(Deserialize)]
 struct EventsQuery {
     /// Return events with `seq > since` (default 0 = full buffer). Non-destructive.
@@ -1467,6 +1890,7 @@ fn parse_security_policy(
         akm,
         cipher,
         psk,
+        radius: None,
         pmf,
     })
 }
@@ -2209,10 +2633,12 @@ async fn commit_wcfg(
     Ok(Json(CommitResult { pushed, offline }))
 }
 
-/// Serve the management plane. HTTP is always on; HTTPS starts when configured.
-/// A missing certificate/key pair is generated (self-signed) and persisted, so
-/// the same identity is reused on the next start.
+/// Serve the management plane. Plaintext HTTP is loopback-only; HTTPS starts
+/// when configured and is the only listener allowed off-box. A missing
+/// certificate/key pair is generated (self-signed) and persisted, so the same
+/// identity is reused on the next start.
 pub async fn serve(state: Arc<AppData>, settings: WebSettings) -> Result<()> {
+    settings.validate()?;
     let app = with_auth(router(state), &settings);
     if settings.auth.is_some() {
         logx::admin(format!(
@@ -2227,8 +2653,9 @@ pub async fn serve(state: Arc<AppData>, settings: WebSettings) -> Result<()> {
         "web management plane listening on http://{}",
         settings.http
     ));
+    let http_app = app.clone().layer(Extension(Scheme::Http));
     let Some(https) = settings.https else {
-        axum::serve(http, app).await?;
+        axum::serve(http, http_app).await?;
         return Ok(());
     };
 
@@ -2247,9 +2674,8 @@ pub async fn serve(state: Arc<AppData>, settings: WebSettings) -> Result<()> {
         inner: listener,
         acceptor: TlsAcceptor::from(Arc::new(tls)),
     };
-    // HTTP and HTTPS run side by side; either one ending is fatal.
-    let http_app = app.clone();
-    let https_app = app;
+    // HTTP is loopback-only (enforced by validate); HTTPS is the public listener.
+    let https_app = app.layer(Extension(Scheme::Https));
     tokio::try_join!(
         async { axum::serve(http, http_app).await.map_err(anyhow::Error::from) },
         async { axum::serve(tls_listener, https_app).await.map_err(anyhow::Error::from) },
@@ -2329,7 +2755,26 @@ fn load_or_create_identity(
     let certs = load_pem_certs(&cert_path)?;
     let fingerprint = fingerprint(certs[0].as_ref());
     let key = load_pem_key(&key_path)?;
+    if self_signed_marker(&cert_path).exists() {
+        tracing::warn!(
+            "[!] web TLS uses a self-signed certificate (sha256 {fingerprint}); fine for home \
+             use, configure [web] https_cert/https_key from a CA for office deployments"
+        );
+        logx::system(format!(
+            "web TLS self-signed certificate in use ({fingerprint}); install a CA-issued pair \
+             for office deployments, then remove {}",
+            self_signed_marker(&cert_path).display()
+        ));
+    }
     Ok((certs, key, fingerprint))
+}
+
+/// Sidecar written next to an auto-generated pair. Its presence is the only
+/// signal needed on later starts; delete it after installing a CA-issued pair.
+fn self_signed_marker(cert_path: &FsPath) -> PathBuf {
+    let mut path = cert_path.as_os_str().to_owned();
+    path.push(".self-signed");
+    PathBuf::from(path)
 }
 
 fn load_pem_certs(path: &FsPath) -> Result<Vec<rustls::pki_types::CertificateDer<'static>>> {
@@ -2379,6 +2824,13 @@ fn generate_self_signed(cert_path: &FsPath, key_path: &FsPath, bind: ListenAddr)
             sans.push(name);
         }
     }
+    // An unspecified bind still needs an IP SAN for the address clients use.
+    if let Some(ip) = primary_ipv4() {
+        let addr = ip.to_string();
+        if !sans.contains(&addr) {
+            sans.push(addr);
+        }
+    }
     let key = rcgen::KeyPair::generate()?;
     let mut params = rcgen::CertificateParams::new(sans)?;
     params
@@ -2394,7 +2846,18 @@ fn generate_self_signed(cert_path: &FsPath, key_path: &FsPath, bind: ListenAddr)
     fs::write(cert_path, cert.pem()).with_context(|| format!("write {}", cert_path.display()))?;
     fs::write(key_path, key.serialize_pem())
         .with_context(|| format!("write {}", key_path.display()))?;
+    fs::write(self_signed_marker(cert_path), b"")
+        .with_context(|| "write self-signed marker")?;
     Ok(())
+}
+
+/// Best-effort primary IPv4 for the certificate SAN. `connect` on a UDP socket
+/// sends nothing; it only asks the routing table which source address it would
+/// use, so this works without network access.
+fn primary_ipv4() -> Option<std::net::IpAddr> {
+    let sock = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    sock.connect("192.0.2.1:9").ok()?;
+    sock.local_addr().ok().map(|addr| addr.ip())
 }
 
 fn hostname() -> Option<String> {
@@ -2428,12 +2891,19 @@ mod tests {
     use tower::ServiceExt;
 
     fn test_state() -> Arc<AppData> {
+        test_state_with_certs(CertStore::default_dir())
+    }
+
+    fn test_state_with_certs(cert_dir: PathBuf) -> Arc<AppData> {
         let db = Arc::new(crate::db::Db::open_in_memory().unwrap());
         Arc::new(AppData::new(
             Arc::new(DeviceStore::new(db.clone())),
             Arc::new(RadioStore::new(db.clone())),
             Arc::new(StationStore::new(db.clone())),
             Arc::new(ProfileStore::new(db.clone())),
+            Arc::new(Dot1xStore::new(db.clone())),
+            Arc::new(CertStore::new(db.clone(), cert_dir)),
+            Arc::new(ShareStore::new(db.clone())),
             Arc::new(FirmwareStore::new(db.clone())),
             Arc::new(FirmwarePolicy::new(db.clone()).unwrap()),
             Arc::new(UpgradeRegistry::new()),
@@ -2473,6 +2943,18 @@ mod tests {
             )
             .await
             .unwrap()
+    }
+
+    fn cookie_pair(resp: &Response) -> String {
+        resp.headers()
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string()
     }
 
     #[tokio::test]
@@ -2569,9 +3051,280 @@ mod tests {
         assert_eq!(after.status(), StatusCode::UNAUTHORIZED);
     }
 
+    #[tokio::test]
+    async fn https_listener_marks_session_cookie_secure() {
+        let app = with_auth(router(test_state()), &auth_settings())
+            .layer(Extension(Scheme::Https));
+        let ok = post_login(&app, "admin", "s3cret").await;
+        assert_eq!(ok.status(), StatusCode::SEE_OTHER);
+        let cookie = ok
+            .headers()
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(cookie.contains("; Secure"));
+    }
+
+    #[tokio::test]
+    async fn login_locks_out_after_repeated_failures() {
+        let app = with_auth(router(test_state()), &auth_settings());
+        for _ in 0..LOGIN_MAX_FAILURES {
+            assert_eq!(
+                post_login(&app, "admin", "wrong").await.status(),
+                StatusCode::UNAUTHORIZED
+            );
+        }
+        // The lockout applies before the password is checked.
+        assert_eq!(
+            post_login(&app, "admin", "s3cret").await.status(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
+    }
+
+    #[tokio::test]
+    async fn api_responses_are_not_cacheable() {
+        let app = with_auth(router(test_state()), &auth_settings());
+        let login = post_login(&app, "admin", "s3cret").await;
+        let cookie = cookie_pair(&login);
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/devices")
+                    .header(header::COOKIE, cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(
+            res.headers().get(header::CACHE_CONTROL).unwrap(),
+            "no-store"
+        );
+    }
+
+    #[tokio::test]
+    async fn dot1x_secrets_are_write_only() {
+        let state = test_state();
+        let app = with_auth(router(state.clone()), &auth_settings());
+        let login = post_login(&app, "admin", "s3cret").await;
+        let cookie = cookie_pair(&login);
+
+        let body = r#"{"enabled":false,"shared_secret":"radius-secret","upstream_secret":"upstream-secret","p12_password":"import-pass"}"#;
+        let put = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/dot1x")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::COOKIE, cookie.clone())
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(put.status(), StatusCode::OK);
+        let body = put.into_body().collect().await.unwrap().to_bytes();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["shared_secret"], SECRET_MASK);
+        assert_eq!(json["upstream_secret"], SECRET_MASK);
+        assert_eq!(json["p12_password"], SECRET_MASK);
+
+        // Round-tripping the mask keeps the stored secrets.
+        let body = r#"{"enabled":false,"shared_secret":"********","upstream_secret":"********","p12_password":"********"}"#;
+        let put = app
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/dot1x")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::COOKIE, cookie)
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(put.status(), StatusCode::OK);
+        let cfg = state.dot1x.config().unwrap();
+        assert_eq!(cfg.shared_secret, "radius-secret");
+        assert_eq!(cfg.upstream_secret, "upstream-secret");
+        assert_eq!(cfg.p12_password, "import-pass");
+    }
+
+    #[tokio::test]
+    async fn ssid_override_secret_is_write_only() {
+        let state = test_state();
+        let app = with_auth(router(state.clone()), &auth_settings());
+        let login = post_login(&app, "admin", "s3cret").await;
+        let cookie = cookie_pair(&login);
+
+        let body = r#"{"ssid":"corp","provider":"external","method":"peap","upstream_addr":"10.0.0.9:1812","upstream_secret":"ssid-secret"}"#;
+        let put = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/dot1x/ssids")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::COOKIE, cookie.clone())
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(put.status(), StatusCode::OK);
+        let bytes = put.into_body().collect().await.unwrap().to_bytes();
+        let list: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(list[0]["upstream_secret"], SECRET_MASK);
+
+        // Round-tripping the mask keeps the stored secret.
+        let body = r#"{"ssid":"corp","provider":"external","method":"peap","upstream_addr":"10.0.0.9:1812","upstream_secret":"********"}"#;
+        let put = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/dot1x/ssids")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::COOKIE, cookie)
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(put.status(), StatusCode::OK);
+        let row = state.dot1x.ssid_override("corp").unwrap().unwrap();
+        assert_eq!(row.upstream_secret.as_deref(), Some("ssid-secret"));
+    }
+
+    #[tokio::test]
+    async fn share_links_bypass_session_auth() {
+        let app = with_auth(router(test_state()), &auth_settings());
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/share/unknown-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        // Reaching the handler proves the share routes are public; the token
+        // itself is unknown, so the handler answers 404 instead of 401.
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn share_meta_hides_p12_password_until_unlock() {
+        let dir = std::env::temp_dir().join(format!(
+            "miniac-share-meta-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        let state = test_state_with_certs(dir.clone());
+        let issued = state
+            .certs
+            .issue_client("alice@example.com", "", 30, "")
+            .unwrap();
+        let created = state
+            .shares
+            .create(
+                &issued.record.serial,
+                crate::security::shares::ShareMode::Remote,
+                600,
+                5,
+            )
+            .unwrap();
+        let token = created.token.clone();
+        let pin = created.pin.clone().unwrap();
+        let app = router(state);
+
+        // The CA is public material but still requires a live share token.
+        let ca = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/share/{token}/ca"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ca.status(), StatusCode::OK);
+        let ca = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/share/unknown-token/ca")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ca.status(), StatusCode::NOT_FOUND);
+
+        let meta = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/share/{token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let body = meta.into_body().collect().await.unwrap().to_bytes();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(json["p12_password"].is_null());
+
+        let unlock = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/share/{token}/unlock"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(format!(r#"{{"pin":"{pin}"}}"#)))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unlock.status(), StatusCode::OK);
+        let cookie = unlock
+            .headers()
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string();
+        let body = unlock.into_body().collect().await.unwrap().to_bytes();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(json["p12_password"].is_string());
+
+        let meta = app
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/share/{token}"))
+                    .header(header::COOKIE, cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let body = meta.into_body().collect().await.unwrap().to_bytes();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(json["p12_password"].is_string());
+
+        fs::remove_dir_all(dir).ok();
+    }
+
     #[test]
     fn expired_session_is_pruned() {
-        let auth = AuthState::new("admin", "s3cret", Duration::from_secs(60), false);
+        let auth = AuthState::new("admin", "s3cret", Duration::from_secs(60));
         let token = auth.create();
         assert!(auth.valid(&token));
 

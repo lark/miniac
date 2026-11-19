@@ -31,8 +31,11 @@ not been verified.
 - WLAN and radio configuration with AC-wide templates plus per-AP overrides
 - Firmware upload and upgrade (H3C, TP-Link and Ruijie image formats)
 - Client station tracking, forced disconnect, AP reset/disable and LED control
-- Embedded web UI and REST API, with session-cookie authentication and a
-  configurable lifetime
+- Embedded web UI and REST API: loopback-only plaintext HTTP, optional HTTPS,
+  and session-cookie authentication enforced whenever the UI is off-loopback
+- Built-in 802.1X authenticator: PEAPv0/MS-CHAPv2, EAP-TLS and
+  EAP-TTLS/MS-CHAPv2, or proxying to an upstream RADIUS server
+- Local 802.1X CA, certificate issuance and share links for client enrollment
 - SQLite persistence for devices, WLAN templates, firmware and upgrade history
 
 ## Quick start
@@ -46,13 +49,21 @@ cargo build --release
 ```
 
 Then open <http://127.0.0.1:8246>. By default the AC accepts CAPWAP peers only
-from private and loopback networks, and the web UI listens on loopback only.
+from private and loopback networks. Plaintext HTTP is restricted to loopback;
+remote management uses HTTPS.
 
-Typical deployment behind a management network:
+For a management network, enable HTTPS and set credentials in `miniac.ini`:
 
-```sh
-./target/release/miniac -w 0.0.0.0:8246 -a 192.168.5.0/24
+```ini
+[web]
+auth_user = admin
+auth_password = change-me
+https_addr = 0.0.0.0
 ```
+
+Then open `https://<ac-address>:8443`. The first HTTPS start creates a
+self-signed certificate under `certs/web/`; install a CA-issued certificate for
+office deployments (see [Certificates](#certificates)).
 
 ## Command line
 
@@ -61,8 +72,8 @@ Typical deployment behind a management network:
 | `-a <cidr[,..]>` | CAPWAP peer allow list (repeatable; replaces the default) |
 | `-b <ip[,..]>` | CAPWAP unicast bind address (repeatable; disables broadcast discovery) |
 | `-i <iface>` | Bind CAPWAP and stage-1 sockets to one interface |
-| `-w [addr:]port` | HTTP web UI (default `127.0.0.1:8246`) |
-| `-W [addr:]port` | HTTPS web UI (default `127.0.0.1:8443` when enabled) |
+| `-w [addr:]port` | Loopback HTTP web UI (default `127.0.0.1:8246`; non-loopback addresses are rejected) |
+| `-W [addr:]port` | HTTPS web UI (default `127.0.0.1:8443` when enabled); a non-loopback address requires `auth_user`/`auth_password` |
 | `-c <file>` | INI file (default `./miniac.ini` when present) |
 | `-d <dir>` | Run directory (created if missing); relative runtime paths — `-c`, `-D`, `miniac.db`, `firmware/`, `certs/` — resolve against it |
 | `-D <file>` | Plaintext CAPWAP control dump for debugging |
@@ -81,6 +92,7 @@ allow = 192.168.5.0/24
 # iface = eth0
 
 [web]
+# Plaintext HTTP is loopback-only; use https_addr for remote access.
 http_addr = 127.0.0.1
 http_port = 8246
 auth_user = admin
@@ -103,6 +115,9 @@ session_ttl_minutes = 480
 # mumimo = 7
 # band_navigation = 1
 ```
+
+Startup fails if `[web] http_addr` is not loopback, or if `[web] https_addr` is
+off-loopback while `auth_user`/`auth_password` are unset.
 
 ## WTP DHCP with dnsmasq
 
@@ -164,6 +179,11 @@ Notes:
 
 ## Certificates
 
+MiniAC uses three independent certificate sets: CAPWAP DTLS, the web UI and
+802.1X.
+
+### CAPWAP DTLS identity
+
 The repository ships a self-signed, redistributable DTLS identity under
 `certs/default/server.pem` (RSA-2048, SHA-256). The tested AP families — H3C
 AX60 and TP-Link TL-AP1300GI — complete the static-RSA handshake with it.
@@ -182,6 +202,73 @@ is server-only; the AC never requests or validates a client certificate. See
 [doc/cert-param.md](doc/cert-param.md) for algorithms, cipher suites, coverage
 rationale and regeneration commands.
 
+### Web UI TLS
+
+When `[web] https_addr` is set and `https_cert`/`https_key` are not configured,
+MiniAC creates a self-signed pair at `certs/web/cert.pem` and `certs/web/key.pem`
+on first start. The certificate covers `localhost`, `127.0.0.1`, `::1`, the bind
+address, the host name and the primary IPv4 address.
+
+The startup log prints the certificate SHA-256 fingerprint. While the
+auto-generated pair is in use, every start also warns and names
+`certs/web/cert.pem.self-signed`. For office deployments, configure a
+CA-issued pair instead:
+
+```ini
+[web]
+https_cert = /etc/miniac/web-cert.pem
+https_key  = /etc/miniac/web-key.pem
+```
+
+Make sure the certificate SAN covers the name or address users type. After
+replacing the pair, delete the `.self-signed` marker to stop the warning.
+
+### 802.1X certificates
+
+The AC runs a local CA under `certs/eap/`:
+
+| File | Purpose |
+|---|---|
+| `ca.pem`, `ca-key.pem` | Local CA (10 years, created on first use; private key mode `0600`) |
+| `client_ca.pem` | CA certificate used to validate EAP-TLS supplicants |
+| `server.pem`, `server-key.pem` | CA-issued server identity for PEAP/TTLS/TLS (preferred) |
+| `cert.pem`, `key.pem` | Self-signed fallback server identity, created when `server.pem` is absent |
+
+Issue the server identity with `POST /api/dot1x/certs/server`, and client
+certificates with `POST /api/dot1x/certs` (the common name is the user name).
+PEAP/TTLS clients validate the server certificate, so install an issued
+`server.pem` for production and let clients trust the CA, downloadable from
+`GET /api/dot1x/certs/ca`. A newly issued certificate takes effect without
+restarting the AC. Each certificate can be downloaded as PEM, private-key PEM
+or a PKCS#12 bundle. The bundle contains the leaf certificate, its key and the
+CA. One global import password protects every bundle; a random one is generated
+on first start and is shown after unlocking a share link. Change it with
+`PUT /api/dot1x` (`p12_password`) before handing out bundles. The API masks
+stored secrets, so set a value you know if you plan manual imports.
+
+EAP users are stored in the database. Add them with `POST /api/dot1x/users`;
+`allow_tls` enables EAP-TLS for that user. Revoking a certificate makes it
+invalid for EAP-TLS authentication and blocks its download, bundle and share
+creation.
+
+### Certificate share links
+
+`POST /api/dot1x/certs/{serial}/shares` creates a link for an end user:
+
+- `present` — no PIN, valid for 10 minutes, one download. Use it while the user
+  is in front of you; the link is revoked after the bundle is fetched.
+- `remote` — valid for 24 hours by default, protected by a six-digit PIN with
+  five attempts. The PIN is returned once when the link is created; a correct
+  PIN opens a 10-minute download session.
+
+The link does not require a web login; treat it as a bearer credential and
+publish share links over HTTPS. While the link is live, the CA is available at
+`/api/share/{token}/ca` and the bundle at `/api/share/{token}/bundle`; both use
+the scheme of the request. Revoked or expired links return 404. A `present`
+link is claimed atomically before the bundle is built, so only one request can
+receive it. The import password is returned only after the PIN check (or
+immediately for `present` links).
+
 ## Runtime files
 
 Relative paths are resolved against the run directory (`-d`, default: the
@@ -189,7 +276,9 @@ current directory):
 
 `miniac.db`, SQLite database, created on first start
 `miniac.ini`, Optional configuration file
-`certs/`, DTLS identities
+`certs/default/`, `certs/<vendor>/`, CAPWAP DTLS identities
+`certs/web/`, Web UI TLS identity, created on first HTTPS start
+`certs/eap/`, 802.1X CA, trust anchor and server identity
 `firmware/`, Uploaded AP firmware images
 
 ## Web API
@@ -206,14 +295,28 @@ The UI is served from `/`; the REST API lives under `/api`:
 - `POST /api/devices/{mac}/config-update`, `/reset`, `/disable`
 - `GET /api/wcfg`, `PUT /api/wcfg/global/radio/{band}`, `POST /api/wcfg/commit`
 - `GET /api/events`
+- `GET|PUT /api/dot1x`, `GET|POST /api/dot1x/users`, `DELETE /api/dot1x/users/{username}`
+- `GET|POST /api/dot1x/ssids`, `DELETE /api/dot1x/ssids/{ssid}`
+- `GET|POST /api/dot1x/certs`, `POST /api/dot1x/certs/server`, `GET /api/dot1x/certs/ca`
+- `GET /api/dot1x/certs/{serial}`, `POST /api/dot1x/certs/{serial}/revoke`
+- `GET /api/dot1x/certs/{serial}/cert`, `/key`, `/bundle`; `POST /api/dot1x/certs/{serial}/shares`
+- `GET /api/dot1x/shares`, `DELETE /api/dot1x/shares/{id}`
+- Public share links: `GET /api/share/{token}`, `POST /api/share/{token}/unlock`,
+  `GET /api/share/{token}/bundle`, `GET /api/share/{token}/ca`
 
-The web server has optional cookie-based authentication. Set both `auth_user`
-and `auth_password` under `[web]` to enable it. Unauthenticated browser requests
-are redirected to `/login`; unauthenticated API requests get `401` with
-`{"error":"authentication required"}`. A successful login sets an `HttpOnly`,
+The 802.1X endpoints are API-only for now; the embedded UI does not manage them.
+
+The web UI supports cookie-based authentication. Set both `auth_user` and
+`auth_password` under `[web]`; this is mandatory when `https_addr` is not
+loopback, otherwise startup fails. When authentication is configured,
+unauthenticated browser requests are redirected to `/login`; unauthenticated
+API requests get `401` with `{"error":"authentication required"}`. A successful
+login sets an `HttpOnly`,
 `SameSite=Strict` session cookie with `Max-Age` equal to `session_ttl_minutes`
-(default 480). Sessions live in memory, so restarting the AC logs everyone out,
-and logged-out or expired tokens are rejected immediately.
+(default 480); `Secure` is added when the browser-facing scheme is HTTPS. Five
+consecutive failures lock login for 60 seconds. Sessions live in memory, so
+restarting the AC logs everyone out, and logged-out or expired tokens are
+rejected immediately. API responses carry `Cache-Control: no-store`.
 
 For scripts, keep a cookie jar:
 
@@ -223,11 +326,11 @@ curl -c cookies -d 'username=admin&password=change-me' \
 curl -b cookies http://127.0.0.1:8246/api/devices
 ```
 
-Without credentials the UI is unauthenticated, so keep it on loopback or behind
-an authenticating reverse proxy. Login credentials and the session cookie are
-only as safe as the transport: when exposing the UI beyond loopback, serve it
-over HTTPS (`https_cert`/`https_key`; the cookie then also gets `Secure`) and
-restrict the INI file to the service account (`chmod 600`).
+Loopback-only HTTP may run without credentials. Any off-loopback listener
+requires HTTPS and credentials; startup refuses anything else. A same-host
+reverse proxy may terminate TLS and forward to the loopback HTTP listener, but
+it must send `X-Forwarded-Proto: https` so generated links and cookies use
+HTTPS. Restrict the INI file to the service account (`chmod 600`).
 
 ## Documentation
 
@@ -247,11 +350,12 @@ Build, test and repository layout notes are in
   other listed models and vendors are experimental.
 - DTLS is server-only; static RSA provides no forward secrecy. Both are
   constraints of the tested firmware, not preferences.
-- Protocol models for 802.11k/v/r roaming and 802.1X/RSN are present but not yet
+- Protocol models for 802.11k/v/r roaming and RSN policy are present but not yet
   wired into the live configuration path.
-- Web authentication is optional cookie-based auth; enable it and use HTTPS
-  whenever the UI is reachable beyond loopback. Sessions are invalidated by a
-  restart.
+- The 802.1X authenticator and PKI are API-managed: the embedded UI does not
+  cover them, and the AC does not push per-SSID 802.1X/AAA settings to APs yet.
+- Plaintext HTTP is loopback-only; any off-loopback listener requires HTTPS and
+  credentials. Sessions are invalidated by a restart.
 
 ## License
 

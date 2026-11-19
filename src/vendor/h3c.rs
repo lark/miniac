@@ -911,6 +911,7 @@ mod tests {
                 akm: Akm::PskSae,
                 cipher: Cipher::Ccmp,
                 psk: Some("person0finterest".into()),
+                radius: None,
                 pmf: Pmf::Disabled,
             },
             ..WlanConfig::default()
