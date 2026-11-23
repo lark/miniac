@@ -2,6 +2,7 @@
 //!
 //! Copyright (c) 2026  Wang Jian
 
+mod capability;
 mod capwap;
 mod config;
 mod connection;
@@ -206,6 +207,7 @@ async fn main() -> Result<()> {
     let wtp_cmd_reg = Arc::new(wtpcmd::WtpCmdRegistry::new()); // web -> live-session reset/disable/release-client trigger
     let wcfg = Arc::new(wcfg::WirelessConfigStore::new(db.clone())); // global wireless config + overrides + pending set
     let caps = Arc::new(fleet::ProductCapsStore::new(db.clone())); // product capability registry for the security recommender
+    let features = Arc::new(capability::registry::FeatureRegistry::from_db(&db)?); // AP-side 11k/v/r feature registry
     info!("[*] persistence ready (miniac.db)");
     logx::system("persistence initialized (miniac.db)".to_string());
 
@@ -227,6 +229,7 @@ async fn main() -> Result<()> {
         wtp_cmd_reg.clone(),
         wcfg.clone(),
         caps.clone(),
+        features.clone(),
     ));
     {
         let web_settings = settings.web.clone();
@@ -322,6 +325,8 @@ async fn main() -> Result<()> {
             cfg_update_reg.clone(),
             wtp_cmd_reg.clone(),
             wcfg.clone(),
+            features.clone(),
+            dot1x.clone(),
             source.clone(),
             settings.h3c,
         )));
@@ -353,6 +358,8 @@ async fn run_control_socket(
     cfg_update_reg: Arc<config::ConfigUpdateRegistry>,
     wtp_cmd_reg: Arc<wtpcmd::WtpCmdRegistry>,
     wcfg: Arc<wcfg::WirelessConfigStore>,
+    features: Arc<capability::registry::FeatureRegistry>,
+    dot1x: Arc<security::creds::Dot1xStore>,
     source: Arc<settings::SourceFilter>,
     h3c: settings::H3cSettings,
 ) -> Result<()> {
@@ -477,6 +484,8 @@ async fn run_control_socket(
                 cfg_update_reg.clone(),
                 wtp_cmd_reg.clone(),
                 wcfg.clone(),
+                features.clone(),
+                dot1x.clone(),
                 ac_ips[0],
                 h3c,
             )
@@ -543,6 +552,24 @@ fn render_model(value: &[u8]) -> String {
     }
 }
 
+/// Effective AP-side capabilities for one session's WTP, used to apply
+/// tier-scoped SSIDs. The stored device row is the single source of truth, so
+/// this matches what the web plane materializes from the same row.
+fn session_caps(
+    features: &capability::registry::FeatureRegistry,
+    devices: &device::DeviceStore,
+    mac: device::Mac,
+) -> capability::DeviceCaps {
+    let dev = devices.get(mac).ok().flatten();
+    let vendor = dev.as_ref().and_then(|d| d.vendor.clone()).unwrap_or_default();
+    let model = dev.as_ref().and_then(|d| d.model.clone()).unwrap_or_default();
+    let version = dev
+        .as_ref()
+        .and_then(|d| d.sw_version.clone())
+        .unwrap_or_default();
+    features.caps_for(&vendor, &model, &version)
+}
+
 async fn start_new_session(
     peer: SocketAddr,
     profile: vendor::profile::VendorProfile,
@@ -558,6 +585,8 @@ async fn start_new_session(
     cfg_update: Arc<config::ConfigUpdateRegistry>,
     wtp_cmd: Arc<wtpcmd::WtpCmdRegistry>,
     wcfg: Arc<wcfg::WirelessConfigStore>,
+    features: Arc<capability::registry::FeatureRegistry>,
+    dot1x: Arc<security::creds::Dot1xStore>,
     ac_ip: Ipv4Addr,
     h3c: settings::H3cSettings,
 ) -> mpsc::Sender<Vec<u8>> {
@@ -571,7 +600,7 @@ async fn start_new_session(
         info!("[*] with {}: session thread spawned ({:?})", peer, profile);
         if let Err(e) = handle_session(
             peer, profile, rx, sock_clone, conf_clone, devices, radios, stations, fw, fw_policy,
-            upgrade, cfg_update, wtp_cmd, wcfg, ac_ip, h3c,
+            upgrade, cfg_update, wtp_cmd, wcfg, features, dot1x, ac_ip, h3c,
         )
         .await
         {
@@ -585,14 +614,90 @@ async fn start_new_session(
 /// Build the ordered list of WLAN configurations to push to a WTP from its
 /// per-radio store entries (`radio_wlans`). Auth type follows the security
 /// policy: open networks use the legacy open-authentication byte, anything with
-/// a PSK uses RSN.
+/// a key manager uses RSN.
+///
+/// Enterprise WLANs are resolved here, not at save time:
+/// - a `builtin` RADIUS source becomes this session's AC address, the live
+///   `dot1x_config` listen port and its shared secret;
+/// - an AP whose effective capability (`product_features` + `AcCap`) cannot
+///   express 802.1X is skipped, as is an enterprise WLAN whose endpoint is
+///   incomplete. Both are logged without any secret material.
 fn configs_from_store(
     radios: &radio::RadioStore,
     mac: device::Mac,
+    devices: &device::DeviceStore,
+    features: &capability::registry::FeatureRegistry,
+    ac_ip: Ipv4Addr,
+    dot1x: &security::creds::Dot1xConfig,
 ) -> Result<Vec<config::WlanConfig>> {
+    let caps = session_caps(features, devices, mac);
+    let enterprise_ok = caps
+        .effective(capability::features::Feature::AkmEap)
+        .satisfied();
     let mut out = Vec::new();
     for rw in radios.list_wlans_enabled(mac)? {
-        let auth_type = rw.security.auth_type();
+        let mut security = rw.security.clone();
+        if security.akm.is_enterprise() {
+            if !enterprise_ok {
+                warn!(
+                    "[!] {}: enterprise SSID '{}' skipped (AP cannot express 802.1X)",
+                    device::mac_to_str(mac),
+                    rw.ssid
+                );
+                continue;
+            }
+            let Some(radius) = security.radius.as_mut() else {
+                warn!(
+                    "[!] {}: enterprise SSID '{}' has no RADIUS policy, skipped",
+                    device::mac_to_str(mac),
+                    rw.ssid
+                );
+                continue;
+            };
+            match radius.source {
+                config::RadiusSource::Builtin => {
+                    if !dot1x.enabled || dot1x.shared_secret.is_empty() {
+                        warn!(
+                            "[!] {}: enterprise SSID '{}' skipped (802.1X service disabled or \
+                             missing a shared secret)",
+                            device::mac_to_str(mac),
+                            rw.ssid
+                        );
+                        continue;
+                    }
+                    // Advertise the configured RADIUS address when it names a
+                    // concrete local interface; otherwise fall back to the AC's
+                    // CAPWAP address.
+                    radius.auth_server = dot1x
+                        .server_ip
+                        .trim()
+                        .parse::<IpAddr>()
+                        .ok()
+                        .filter(|ip| !ip.is_unspecified())
+                        .map(|ip| ip.to_string())
+                        .unwrap_or_else(|| ac_ip.to_string());
+                    radius.auth_port = dot1x.listen_port;
+                    // The built-in authenticator answers authentication only.
+                    radius.acct_server.clear();
+                    radius.acct_port = 0;
+                    radius.secret = Some(dot1x.shared_secret.clone());
+                }
+                config::RadiusSource::External => {
+                    if radius.auth_server.is_empty()
+                        || radius.secret.as_deref().unwrap_or("").is_empty()
+                    {
+                        warn!(
+                            "[!] {}: enterprise SSID '{}' skipped (incomplete external RADIUS \
+                             endpoint)",
+                            device::mac_to_str(mac),
+                            rw.ssid
+                        );
+                        continue;
+                    }
+                }
+            }
+        }
+        let auth_type = security.auth_type();
         out.push(config::WlanConfig {
             radio_id: rw.radio_id,
             wlan_id: rw.wlan_id,
@@ -603,7 +708,7 @@ fn configs_from_store(
             tunnel_mode: 0,
             suppress_ssid: !rw.broadcast,
             ssid: rw.ssid.clone().into_bytes(),
-            security: rw.security.clone(),
+            security,
             wlan_enable: rw.wlan_enable,
             isolate: rw.isolate,
             broadcast: rw.broadcast,
@@ -613,6 +718,19 @@ fn configs_from_store(
         });
     }
     Ok(out)
+}
+
+/// Read the live 802.1X configuration and build a WTP's push list, so an
+/// edited secret or listen port applies to the next push without a restart.
+fn configs_for_session(
+    radios: &radio::RadioStore,
+    mac: device::Mac,
+    devices: &device::DeviceStore,
+    features: &capability::registry::FeatureRegistry,
+    ac_ip: Ipv4Addr,
+    dot1x: &security::creds::Dot1xStore,
+) -> Result<Vec<config::WlanConfig>> {
+    configs_from_store(radios, mac, devices, features, ac_ip, &dot1x.config()?)
 }
 
 /// Apply one TP-Link station report: upsert the reported stations and delete the
@@ -809,6 +927,8 @@ async fn handle_session(
     cfg_update: Arc<config::ConfigUpdateRegistry>,
     wtp_cmd: Arc<wtpcmd::WtpCmdRegistry>,
     wcfg: Arc<wcfg::WirelessConfigStore>,
+    features: Arc<capability::registry::FeatureRegistry>,
+    dot1x: Arc<security::creds::Dot1xStore>,
     ac_ip: Ipv4Addr,
     h3c: settings::H3cSettings,
 ) -> Result<()> {
@@ -1288,16 +1408,17 @@ async fn handle_session(
                             // WTPs already carrying rows (materialized or legacy)
                             // are left as-is.
                             if radios.list_wlans(mac)?.is_empty() {
-                                wcfg.materialize(&radios, mac)?;
+                                let caps = session_caps(&features, &devices, mac);
+                                wcfg.materialize_with(&radios, mac, |g, _| g.applies_to(&caps))?;
                             }
                             // Build the WTP's WLAN list from the radio_wlans store,
                             // which `materialize` above seeded from the AC-wide
                             // global template (the initialization defaults live in
                             // the DB, so there is no hardcoded fallback here).
-                            let wlans = configs_from_store(&*radios, mac)?;
+                            let wlans = configs_for_session(&radios, mac, &devices, &features, ac_ip, &dot1x)?;
                             if wlans.is_empty() {
-                                anyhow::bail!(
-                                    "no WLAN configuration for {} (global_wlan default missing)",
+                                warn!(
+                                    "[!] {}: no WLAN configuration to push (all SSIDs skipped or out of scope)",
                                     device::mac_to_str(mac)
                                 );
                             }
@@ -1433,12 +1554,15 @@ async fn handle_session(
                                 // on first contact; the initialization defaults live
                                 // in the DB, so there is no hardcoded fallback.
                                 if radios.list_wlans(mac)?.is_empty() {
-                                    wcfg.materialize(&radios, mac)?;
+                                    let caps = session_caps(&features, &devices, mac);
+                                    wcfg.materialize_with(&radios, mac, |g, _| {
+                                        g.applies_to(&caps)
+                                    })?;
                                 }
-                                let wlans = configs_from_store(&*radios, mac)?;
+                                let wlans = configs_for_session(&radios, mac, &devices, &features, ac_ip, &dot1x)?;
                                 if wlans.is_empty() {
-                                    anyhow::bail!(
-                                        "no WLAN configuration for {} (global_wlan default missing)",
+                                    warn!(
+                                        "[!] {}: no WLAN configuration to push (all SSIDs skipped or out of scope)",
                                         device::mac_to_str(mac)
                                     );
                                 }
@@ -1539,7 +1663,10 @@ async fn handle_session(
                             if profile == vendor::profile::VendorProfile::Ruijie {
                                 let mac = ctx.mac.unwrap_or([0; 6]);
                                 if radios.list_wlans(mac)?.is_empty() {
-                                    wcfg.materialize(&radios, mac)?;
+                                    let caps = session_caps(&features, &devices, mac);
+                                    wcfg.materialize_with(&radios, mac, |g, _| {
+                                        g.applies_to(&caps)
+                                    })?;
                                 }
                                 if radios.list_wlans(mac)?.is_empty() {
                                     warn!(
@@ -1553,7 +1680,7 @@ async fn handle_session(
                                 // branch), so a disabled WLAN is simply not
                                 // pushed. Its row stays in the DB for the
                                 // management view and reappears when re-enabled.
-                                let wlans = configs_from_store(&*radios, mac)?;
+                                let wlans = configs_for_session(&radios, mac, &devices, &features, ac_ip, &dot1x)?;
                                 for radio_id in 1..=2u8 {
                                     let hdr = wcfg.effective_radio(mac, radio_id)?;
                                     if !hdr.enable {

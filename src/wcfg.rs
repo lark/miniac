@@ -14,11 +14,23 @@ use std::sync::Arc;
 use anyhow::Result;
 use rusqlite::{params, OptionalExtension};
 
+use crate::capability::features::DeviceCaps;
+use crate::capability::tier::{Scope, Tier};
 use crate::config::{Akm, Cipher, Pmf, RadiusPolicy, RadiusSource, SecurityPolicy};
 use crate::db::Db;
 use crate::device::Mac;
 use crate::radio::{H3cRadioHeader, RadioStore, RadioWlan};
 use crate::vendor::profile::VendorProfile;
+
+/// Decode the persisted scope columns; an unknown tier falls back to `All`
+/// rather than silently excluding every AP.
+fn scope_from_columns(kind: &str, tier: &str) -> Scope {
+    if kind == "tier" {
+        Tier::from_str(tier).map(Scope::Tier).unwrap_or(Scope::All)
+    } else {
+        Scope::All
+    }
+}
 
 fn now_unix() -> i64 {
     std::time::SystemTime::now()
@@ -95,18 +107,33 @@ pub struct GlobalWlan {
     pub client_count: u32,
     pub vlan_id: u32,
     pub rekey_period: u32,
+    /// Deployment scope; an AP outside it keeps its fixed slot with
+    /// `wlan_enable=false`.
+    pub scope: Scope,
 }
 
 impl GlobalWlan {
-    /// Materialize this template into a per-WTP row.
-    pub fn to_radio_wlan(&self, mac: Mac) -> RadioWlan {
+    /// Whether this template applies to an AP with these capabilities. An
+    /// uncharacterized AP fails a tier scope because its FIT behaviour is
+    /// unproven.
+    pub fn applies_to(&self, caps: &DeviceCaps) -> bool {
+        match self.scope {
+            Scope::All => true,
+            Scope::Tier(t) => crate::capability::tier::evaluate(t, caps).met,
+        }
+    }
+
+    /// Materialize this template into a per-WTP row. `included` is false when
+    /// the AP is outside the scope; the slot is still emitted (disabled) so
+    /// vendor slot numbering never drifts.
+    pub fn to_radio_wlan(&self, mac: Mac, included: bool) -> RadioWlan {
         RadioWlan {
             mac,
             radio_id: self.band,
             wlan_id: self.wlan_id,
             ssid: self.ssid.clone(),
             security: self.security.clone(),
-            wlan_enable: self.wlan_enable,
+            wlan_enable: self.wlan_enable && included,
             isolate: self.isolate,
             broadcast: self.broadcast,
             client_count: self.client_count,
@@ -204,7 +231,8 @@ impl WirelessConfigStore {
         let mut stmt = conn.prepare(
             "SELECT band,wlan_id,ssid,akm,cipher,pmf,psk,
                 radius_source,auth_server,auth_port,acct_server,acct_port,radius_secret,
-                wlan_enable,isolate,broadcast,client_count,vlan_id,rekey_period
+                wlan_enable,isolate,broadcast,client_count,vlan_id,rekey_period,
+                scope_kind,scope_tier
              FROM global_wlan WHERE band=?1 ORDER BY wlan_id",
         )?;
         let rows = stmt.query_map(params![band], row_global_wlan)?;
@@ -219,7 +247,8 @@ impl WirelessConfigStore {
             .query_row(
                 "SELECT band,wlan_id,ssid,akm,cipher,pmf,psk,
                     radius_source,auth_server,auth_port,acct_server,acct_port,radius_secret,
-                    wlan_enable,isolate,broadcast,client_count,vlan_id,rekey_period
+                    wlan_enable,isolate,broadcast,client_count,vlan_id,rekey_period,
+                    scope_kind,scope_tier
                  FROM global_wlan WHERE band=?1 AND wlan_id=?2",
                 params![band, wlan_id],
                 row_global_wlan,
@@ -236,12 +265,52 @@ impl WirelessConfigStore {
         // is a capability decision made at the management boundary.
         w.security.validate()?;
         let conn = self.db.lock();
+        // A tier SSID and a legacy SSID must not share a name, and two tiers
+        // cannot reuse a name with a different security policy: the same ESS
+        // with two different configs makes clients fail with an RSN mismatch
+        // and is hard to attribute.
+        let kind = w.scope.kind_str();
+        let scope_tier = match w.scope {
+            Scope::All => "",
+            Scope::Tier(t) => t.as_str(),
+        };
+        let conflict: Option<(i64, i64)> = conn
+            .query_row(
+                "SELECT band,wlan_id FROM global_wlan
+                 WHERE ssid=?1 AND NOT (band=?2 AND wlan_id=?3)
+                   AND (scope_kind<>?4 OR scope_tier<>?5
+                        OR (?4='tier' AND (akm<>?6 OR cipher<>?7 OR pmf<>?8
+                                           OR psk IS NOT ?9)))
+                 LIMIT 1",
+                params![
+                    w.ssid,
+                    w.band as i64,
+                    w.wlan_id as i64,
+                    kind,
+                    scope_tier,
+                    w.security.akm.as_str(),
+                    w.security.cipher.wire() as i64,
+                    w.security.pmf.as_str(),
+                    w.security.psk
+                ],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        if let Some((band, wlan_id)) = conflict {
+            anyhow::bail!(
+                "SSID '{}' already exists with a different deployment scope or security \
+                 policy (band {band} wlan {wlan_id}); use a distinct name such as '{}-legacy'",
+                w.ssid,
+                w.ssid
+            );
+        }
         conn.execute(
             "INSERT INTO global_wlan (band,wlan_id,ssid,akm,cipher,pmf,psk,
                 radius_source,auth_server,auth_port,acct_server,acct_port,radius_secret,
-                wlan_enable,isolate,broadcast,client_count,vlan_id,rekey_period)
+                wlan_enable,isolate,broadcast,client_count,vlan_id,rekey_period,
+                scope_kind,scope_tier)
              VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,
-                ?19)
+                ?19,?20,?21)
              ON CONFLICT(band,wlan_id) DO UPDATE SET ssid=excluded.ssid,
                 akm=excluded.akm, cipher=excluded.cipher, pmf=excluded.pmf,
                 psk=excluded.psk,
@@ -251,7 +320,8 @@ impl WirelessConfigStore {
                 radius_secret=excluded.radius_secret,
                 wlan_enable=excluded.wlan_enable, isolate=excluded.isolate,
                 broadcast=excluded.broadcast, client_count=excluded.client_count,
-                vlan_id=excluded.vlan_id, rekey_period=excluded.rekey_period",
+                vlan_id=excluded.vlan_id, rekey_period=excluded.rekey_period,
+                scope_kind=excluded.scope_kind, scope_tier=excluded.scope_tier",
             params![
                 w.band,
                 w.wlan_id,
@@ -276,6 +346,8 @@ impl WirelessConfigStore {
                 w.client_count as i64,
                 w.vlan_id as i64,
                 w.rekey_period as i64,
+                kind,
+                scope_tier,
             ],
         )?;
         Ok(())
@@ -533,6 +605,15 @@ impl WirelessConfigStore {
     /// are replaced (so deletions propagate); a band with no global templates is
     /// left untouched (legacy per-AP configuration / not yet configured).
     pub fn materialize(&self, radios: &RadioStore, mac: Mac) -> Result<()> {
+        self.materialize_with(radios, mac, |_, _| true)
+    }
+
+    /// Materialize with a per-WLAN scope predicate. An excluded AP still gets
+    /// the slot, disabled, so vendor slot numbering never drifts.
+    pub fn materialize_with<F>(&self, radios: &RadioStore, mac: Mac, included: F) -> Result<()>
+    where
+        F: Fn(&GlobalWlan, Mac) -> bool,
+    {
         for b in Band::ALL {
             let hdr = self.effective_radio(mac, b.radio_id())?;
             radios.set_h3c_header(mac, &hdr)?;
@@ -542,16 +623,24 @@ impl WirelessConfigStore {
             }
             radios.delete_wlans_for_band(mac, b.radio_id())?;
             for g in &globals {
-                radios.set_wlan(&g.to_radio_wlan(mac))?;
+                radios.set_wlan(&g.to_radio_wlan(mac, included(g, mac)))?;
             }
         }
         Ok(())
     }
 
-    /// Materialize for several WTPs and mark them pending. Returns the MACs.
-    pub fn materialize_all(&self, radios: &RadioStore, macs: &[Mac]) -> Result<Vec<Mac>> {
+    /// Materialize with a scope predicate for every WTP.
+    pub fn materialize_all_with<F>(
+        &self,
+        radios: &RadioStore,
+        macs: &[Mac],
+        included: F,
+    ) -> Result<Vec<Mac>>
+    where
+        F: Fn(&GlobalWlan, Mac) -> bool,
+    {
         for m in macs {
-            self.materialize(radios, *m)?;
+            self.materialize_with(radios, *m, &included)?;
             self.mark_pending(*m)?;
         }
         Ok(macs.to_vec())
@@ -610,6 +699,7 @@ fn row_global_wlan(r: &rusqlite::Row) -> rusqlite::Result<GlobalWlan> {
         client_count: r.get::<_, i64>(16)? as u32,
         vlan_id: r.get::<_, i64>(17)? as u32,
         rekey_period: r.get::<_, i64>(18)? as u32,
+        scope: scope_from_columns(&r.get::<_, String>(19)?, &r.get::<_, String>(20)?),
     })
 }
 
@@ -646,6 +736,7 @@ mod tests {
             client_count: 0,
             vlan_id: 0,
             rekey_period: 0,
+            scope: Scope::All,
         }
     }
 
@@ -673,6 +764,111 @@ mod tests {
         w.set_global_wlan(&g).unwrap();
         w.delete_vlan(20).unwrap();
         assert!(w.list_vlans().unwrap().is_empty());
+    }
+
+    #[test]
+    fn tier_scope_persists_and_excluded_ap_keeps_a_disabled_slot() {
+        let (_db, w, r) = store();
+        let mut g = gw(1, 1, "fast");
+        g.scope = Scope::Tier(Tier::T2Fast);
+        w.set_global_wlan(&g).unwrap();
+        assert_eq!(
+            w.list_global_wlans(1).unwrap()[0].scope,
+            Scope::Tier(Tier::T2Fast)
+        );
+        // AP 1 is in scope, AP 2 is not; both keep the slot.
+        w.materialize_all_with(&r, &[mac(1), mac(2)], |g, m| {
+            !matches!(g.scope, Scope::Tier(_)) || m == mac(1)
+        })
+        .unwrap();
+        let band1 = |m| -> Vec<_> {
+            r.list_wlans(m)
+                .unwrap()
+                .into_iter()
+                .filter(|w| w.radio_id == 1)
+                .collect()
+        };
+        let a = band1(mac(1));
+        let b = band1(mac(2));
+        assert_eq!(a.len(), 1);
+        assert_eq!(b.len(), 1);
+        assert!(a[0].wlan_enable);
+        assert!(!b[0].wlan_enable);
+        assert_eq!(b[0].wlan_id, 1);
+    }
+
+    #[test]
+    fn same_ssid_cannot_mix_legacy_and_tier_scope() {
+        let (_db, w, _r) = store();
+        w.set_global_wlan(&gw(1, 1, "miniac")).unwrap();
+        let mut tiered = gw(1, 2, "miniac");
+        tiered.scope = Scope::Tier(Tier::T2Fast);
+        assert!(w.set_global_wlan(&tiered).is_err());
+        // A different name is accepted.
+        let mut other = gw(1, 2, "miniac-legacy");
+        other.scope = Scope::Tier(Tier::T2Fast);
+        w.set_global_wlan(&other).unwrap();
+    }
+
+    #[test]
+    fn same_ssid_cannot_mix_tiers_or_security() {
+        let (_db, w, _r) = store();
+        let mut t1 = gw(1, 1, "fast");
+        t1.scope = Scope::Tier(Tier::T1Responsive);
+        w.set_global_wlan(&t1).unwrap();
+        // Another tier with the same name is refused.
+        let mut t2 = gw(1, 2, "fast");
+        t2.scope = Scope::Tier(Tier::T2Fast);
+        assert!(w.set_global_wlan(&t2).is_err());
+        // Same tier but a different security policy is refused too.
+        let mut sae = t1.clone();
+        sae.wlan_id = 2;
+        sae.security.akm = Akm::Sae;
+        assert!(w.set_global_wlan(&sae).is_err());
+        // The same tier and security on another band is allowed.
+        let mut other_band = t1.clone();
+        other_band.band = 2;
+        other_band.wlan_id = 2;
+        w.set_global_wlan(&other_band).unwrap();
+    }
+
+    #[test]
+    fn same_tier_ssid_cannot_use_two_psks() {
+        let (_db, w, _r) = store();
+        let mut t1 = gw(1, 1, "home");
+        t1.scope = Scope::Tier(Tier::T1Responsive);
+        w.set_global_wlan(&t1).unwrap();
+        // Same tier and akm/cipher/pmf but a different PSK: one ESS must not
+        // carry two passphrases, clients would fail to roam between bands.
+        let mut other_psk = t1.clone();
+        other_psk.band = 2;
+        other_psk.wlan_id = 2;
+        other_psk.security.psk = Some("passphrase1".into());
+        assert!(w.set_global_wlan(&other_psk).is_err());
+        // The identical passphrase on another band stays allowed.
+        let mut same_psk = t1.clone();
+        same_psk.band = 2;
+        same_psk.wlan_id = 2;
+        w.set_global_wlan(&same_psk).unwrap();
+        // Two enterprise (PSK-less) SSIDs with the same policy are allowed.
+        let mut e1 = gw(1, 3, "corp");
+        e1.scope = Scope::Tier(Tier::T3Enterprise);
+        e1.security.akm = Akm::Dot1x;
+        e1.security.psk = None;
+        e1.security.pmf = Pmf::Required;
+        e1.security.radius = Some(RadiusPolicy {
+            source: RadiusSource::External,
+            auth_server: "10.0.0.1".into(),
+            auth_port: 1812,
+            acct_server: String::new(),
+            acct_port: 0,
+            secret: Some("radius-secret".into()),
+        });
+        w.set_global_wlan(&e1).unwrap();
+        let mut e2 = e1.clone();
+        e2.band = 2;
+        e2.wlan_id = 3;
+        w.set_global_wlan(&e2).unwrap();
     }
 
     #[test]
@@ -784,7 +980,7 @@ mod tests {
             RadiusSource::Builtin
         );
 
-        w.materialize_all(&r, &[mac(1)]).unwrap();
+        w.materialize_all_with(&r, &[mac(1)], |_, _| true).unwrap();
         // The materialized row carries the enterprise policy too.
         let rw = r.get_wlan(mac(1), 1, 1).unwrap().unwrap();
         assert_eq!(rw.security.akm, Akm::Dot1x);
@@ -833,7 +1029,7 @@ mod tests {
         // 2.4G global is replaced with two SSIDs; 5G keeps its seeded template.
         w.set_global_wlan(&gw(1, 1, "corp")).unwrap();
         w.set_global_wlan(&gw(1, 2, "guest")).unwrap();
-        w.materialize_all(&r, &[mac(1)]).unwrap();
+        w.materialize_all_with(&r, &[mac(1)], |_, _| true).unwrap();
 
         let wl = r.list_wlans(mac(1)).unwrap();
         // 2.4G: corp + guest; 5G: the seeded default SSID.

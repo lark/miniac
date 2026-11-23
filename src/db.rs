@@ -271,6 +271,10 @@ CREATE TABLE IF NOT EXISTS global_wlan (
     client_count INTEGER NOT NULL DEFAULT 0,
     vlan_id      INTEGER NOT NULL DEFAULT 0,
     rekey_period INTEGER NOT NULL DEFAULT 0,
+    -- Deployment scope: 'all' (legacy) or 'tier' with the tier id in
+    -- scope_tier. An empty tier id behaves as 'all'.
+    scope_kind   TEXT NOT NULL DEFAULT 'all',
+    scope_tier   TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (band, wlan_id)
 );
 
@@ -351,6 +355,21 @@ CREATE TABLE IF NOT EXISTS product_caps (
     source      TEXT NOT NULL DEFAULT '',
     notes       TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (vendor, model, version)
+);
+"#;
+
+/// AP-side feature registry layout. Unlike `product_caps`, the level is a
+/// five-valued `SupportLevel`, so this stays a separate table.
+const PRODUCT_FEATURES_SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS product_features (
+    vendor   TEXT NOT NULL,
+    model    TEXT NOT NULL DEFAULT '',
+    version  TEXT NOT NULL DEFAULT '',
+    feature  TEXT NOT NULL,
+    level    TEXT NOT NULL,
+    evidence TEXT NOT NULL DEFAULT '',
+    notes    TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (vendor, model, version, feature)
 );
 "#;
 
@@ -486,6 +505,8 @@ impl Db {
                 ("acct_server", "TEXT NOT NULL DEFAULT ''"),
                 ("acct_port", "INTEGER NOT NULL DEFAULT 0"),
                 ("radius_secret", "TEXT"),
+                ("scope_kind", "TEXT NOT NULL DEFAULT 'all'"),
+                ("scope_tier", "TEXT NOT NULL DEFAULT ''"),
             ],
         )
         .context("migrate global_wlan security")?;
@@ -509,6 +530,7 @@ impl Db {
         )
         .context("normalize WPA3 policy rows")?;
         init_product_caps(&conn).context("import product capabilities")?;
+        init_product_features(&conn).context("import product features")?;
         self.sanity_check(&conn)?;
         Ok(())
     }
@@ -554,7 +576,7 @@ fn init_product_caps(conn: &Connection) -> Result<()> {
     }
     conn.execute_batch(PRODUCT_CAPS_SCHEMA)?;
     conn.execute("DELETE FROM product_caps", [])?;
-    for c in crate::fleet::parse_product_caps(crate::fleet::PRODUCT_CAPS_TEXT)? {
+    for c in crate::fleet::parse_product_caps(crate::fleet::SECURITY_CAPS_TEXT)? {
         let (client_min, client_max) = match c.client_range {
             Some(r) => (Some(r.min as i64), Some(r.max as i64)),
             None => (None, None),
@@ -578,6 +600,18 @@ fn init_product_caps(conn: &Connection) -> Result<()> {
             ],
         )?;
     }
+    Ok(())
+}
+
+/// (Re)import the AP-side feature registry from the embedded adaptation text.
+/// This is derived data, so the table is rebuilt on every initialization.
+fn init_product_features(conn: &Connection) -> Result<()> {
+    conn.execute_batch(PRODUCT_FEATURES_SCHEMA)?;
+    conn.execute("DELETE FROM product_features", [])?;
+    let rows = crate::capability::registry::parse_features(
+        crate::capability::registry::ROAMING_CAPS_TEXT,
+    )?;
+    crate::capability::registry::insert_rows(conn, &rows)?;
     Ok(())
 }
 
@@ -618,7 +652,7 @@ mod tests {
         let rows: Vec<(String, String, String, i64, i64)> = conn
             .prepare(
                 "SELECT vendor,model,version,akm_mask,cipher_mask \
-                 FROM product_caps ORDER BY vendor",
+                 FROM product_caps ORDER BY vendor, model",
             )
             .unwrap()
             .query_map([], |r| {
@@ -631,10 +665,55 @@ mod tests {
             rows,
             vec![
                 ("h3c".to_string(), String::new(), String::new(), 7, 7),
+                ("h3c".to_string(), "ax60".to_string(), String::new(), 7, 7),
                 ("ruijie".to_string(), String::new(), String::new(), 0, 0),
+                (
+                    "ruijie".to_string(),
+                    "rg-ap120-a".to_string(),
+                    String::new(),
+                    3,
+                    2
+                ),
+                (
+                    "ruijie".to_string(),
+                    "rg-ap1920".to_string(),
+                    String::new(),
+                    11,
+                    2
+                ),
                 ("tplink".to_string(), String::new(), String::new(), 3, 2),
+                (
+                    "tplink".to_string(),
+                    "ap1300gi".to_string(),
+                    String::new(),
+                    3,
+                    2
+                ),
             ]
         );
+    }
+
+    #[test]
+    fn product_features_imported_on_init() {
+        let db = Db::open_in_memory().unwrap();
+        let conn = db.lock();
+        let n: i64 = conn
+            .query_row("SELECT COUNT(*) FROM product_features", [], |r| r.get(0))
+            .unwrap();
+        assert!(n > 0);
+        let level = |vendor: &str, model: &str, feature: &str| -> String {
+            conn.query_row(
+                "SELECT level FROM product_features \
+                 WHERE vendor=?1 AND model=?2 AND feature=?3",
+                params![vendor, model, feature],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(level("h3c", "ax60", "steer.rssi_kick"), "ac_assisted");
+        assert_eq!(level("h3c", "ax60", "steer.band_steer"), "ac_assisted");
+        assert_eq!(level("h3c", "ax60", "ft.psk"), "ac_assisted");
+        assert_eq!(level("tplink", "ap1300gi", "ft.eap"), "unsupported");
     }
 
     #[test]
@@ -654,7 +733,10 @@ mod tests {
         let n: i64 = conn
             .query_row("SELECT COUNT(*) FROM product_caps", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(n, 3);
+        let expected = crate::fleet::parse_product_caps(crate::fleet::SECURITY_CAPS_TEXT)
+            .unwrap()
+            .len() as i64;
+        assert_eq!(n, expected);
     }
 
     #[test]

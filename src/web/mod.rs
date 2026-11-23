@@ -35,7 +35,13 @@ use sha2::{Digest, Sha256};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::{server::TlsStream, TlsAcceptor};
 
-use crate::config::{Akm, Cipher, Pmf, SecurityPolicy, ConfigUpdateCmd, ConfigUpdateRegistry};
+use crate::capability::planner::{plan_fleet, FleetMember, FleetMode, SsidIntent};
+use crate::capability::tier::{Scope, SsidSecurity, Tier, TriState};
+use crate::capability::{FeatureRegistry, ReasonCode};
+use crate::config::{
+    Akm, Cipher, ConfigUpdateCmd, ConfigUpdateRegistry, Pmf, RadiusPolicy, RadiusSource,
+    SecurityPolicy,
+};
 use crate::fleet::{ClientGroup, FleetClientRange, ProductCapsStore, effective_client_range};
 use crate::vendor::h3c::ConfigUpdateElem;
 use crate::vendor::profile::VendorProfile;
@@ -73,6 +79,8 @@ pub struct AppData {
     pub wcfg: Arc<WirelessConfigStore>,
     /// Product capability registry, read by the security recommender.
     pub caps: Arc<ProductCapsStore>,
+    /// AP-side 11k/v/r feature registry, read by the roaming planner.
+    pub features: Arc<FeatureRegistry>,
 }
 
 impl AppData {
@@ -91,6 +99,7 @@ impl AppData {
         wtp_cmd: Arc<WtpCmdRegistry>,
         wcfg: Arc<WirelessConfigStore>,
         caps: Arc<ProductCapsStore>,
+        features: Arc<FeatureRegistry>,
     ) -> Self {
         AppData {
             devices,
@@ -107,6 +116,7 @@ impl AppData {
             wtp_cmd,
             wcfg,
             caps,
+            features,
         }
     }
 }
@@ -232,6 +242,7 @@ fn router(state: Arc<AppData>) -> Router {
         )
         .route("/api/wcfg/commit", post(commit_wcfg))
         .route("/api/wcfg/security/recommend", get(recommend_security))
+        .route("/api/roaming/plan", get(roaming_plan))
         .route("/api/events", get(list_events))
         .merge(dot1x_certs::admin_routes())
         .merge(dot1x_certs::public_routes())
@@ -927,6 +938,37 @@ struct SecurityDto {
     pmf: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     psk: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    radius: Option<RadiusDto>,
+}
+
+/// API view of an enterprise RADIUS endpoint. The shared secret is never
+/// returned; a configured secret is reported as the mask so the UI can show
+/// "unchanged" without exposing it.
+#[derive(Serialize)]
+struct RadiusDto {
+    source: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    auth_server: String,
+    auth_port: u16,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    acct_server: String,
+    acct_port: u16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    secret: Option<String>,
+}
+
+impl From<&RadiusPolicy> for RadiusDto {
+    fn from(r: &RadiusPolicy) -> Self {
+        RadiusDto {
+            source: r.source.as_str().into(),
+            auth_server: r.auth_server.clone(),
+            auth_port: r.auth_port,
+            acct_server: r.acct_server.clone(),
+            acct_port: r.acct_port,
+            secret: r.secret.as_ref().map(|_| SECRET_MASK.to_string()),
+        }
+    }
 }
 
 impl From<&SecurityPolicy> for SecurityDto {
@@ -936,6 +978,7 @@ impl From<&SecurityPolicy> for SecurityDto {
             cipher: p.cipher.as_str().into(),
             pmf: p.pmf.as_str().into(),
             psk: p.psk.clone(),
+            radius: p.radius.as_ref().map(RadiusDto::from),
         }
     }
 }
@@ -945,16 +988,32 @@ fn serde_default_true() -> bool {
 }
 
 #[derive(Deserialize)]
+struct RadiusReq {
+    /// "builtin" (the AC's own authenticator) or "external".
+    source: Option<String>,
+    auth_server: Option<String>,
+    auth_port: Option<u16>,
+    acct_server: Option<String>,
+    acct_port: Option<u16>,
+    /// `"********"` or omitted keeps the stored secret; an empty string clears
+    /// it. Never echoed by a GET.
+    secret: Option<String>,
+}
+
+#[derive(Deserialize)]
 struct RadioWlanReq {
     radio_id: u8,
     wlan_id: Option<u8>,
     ssid: String,
-    /// Key-management ("open" | "psk" | "psk-sae" | "sae") and cipher
-    /// ("tkip" | "ccmp" | "tkip+ccmp"); pmf defaults to disabled.
+    /// Key-management ("open" | "psk" | "psk-sae" | "sae" | "dot1x" |
+    /// "ft-dot1x") and cipher ("tkip" | "ccmp" | "tkip+ccmp"); pmf defaults to
+    /// disabled.
     akm: String,
     cipher: Option<String>,
     pmf: Option<String>,
     psk: Option<String>,
+    /// RADIUS endpoint for an enterprise akm.
+    radius: Option<RadiusReq>,
     /// H3C 0xfde8 record fields; optional with DB-matching defaults
     /// (record up, SSID visible).
     #[serde(default = "serde_default_true")]
@@ -1008,16 +1067,45 @@ async fn set_device_wlan(
     Json(req): Json<RadioWlanReq>,
 ) -> Result<Json<RadioWlanDto>, ApiError> {
     let mac = device::mac_from_str(&mac).map_err(ApiError::from)?;
+    let wlan_id = req.wlan_id.unwrap_or(1);
+    let existing = st.radios.get_wlan(mac, req.radio_id, wlan_id)?;
+    let existing_radius = existing
+        .as_ref()
+        .and_then(|w| w.security.radius.as_ref());
     let security = parse_security_policy(
         &req.akm,
         req.cipher.as_deref(),
         req.pmf.as_deref(),
         req.psk.as_deref(),
+        req.radius.as_ref(),
+        existing_radius,
     )?;
+    if security.akm.is_enterprise() {
+        if security
+            .radius
+            .as_ref()
+            .is_some_and(|r| r.source == RadiusSource::Builtin)
+        {
+            builtin_radius_ready(&st)?;
+        }
+        match st.devices.get(mac)? {
+            Some(d) if device_enterprise_ok(&st, &d) => {}
+            Some(d) => {
+                return Err(ApiError {
+                    status: StatusCode::CONFLICT,
+                    msg: format!(
+                        "802.1X is not supported by {} {}",
+                        d.vendor.as_deref().unwrap_or("unknown"),
+                        d.model.as_deref().unwrap_or("?")
+                    ),
+                })
+            }
+            None => return Err(ApiError::not_found("device not found")),
+        }
+    }
     let mut warnings = policy_warnings(&st, &security);
     let (client_count, limit_warning) = clamp_client_limit(device_client_range(&st, mac)?, req.client_count);
     warnings.extend(limit_warning);
-    let wlan_id = req.wlan_id.unwrap_or(1);
     let w = RadioWlan {
         mac,
         radio_id: req.radio_id,
@@ -1256,7 +1344,8 @@ async fn set_dot1x(
     State(st): State<Arc<AppData>>,
     Json(req): Json<Dot1xReq>,
 ) -> Result<Json<Dot1xDto>, ApiError> {
-    let mut cfg = st.dot1x.config()?;
+    let previous = st.dot1x.config()?;
+    let mut cfg = previous.clone();
     cfg.enabled = req.enabled;
     if let Some(v) = req.listen_port {
         cfg.listen_port = v;
@@ -1321,6 +1410,23 @@ async fn set_dot1x(
         }
     }
     st.dot1x.set_config(&cfg)?;
+    // A built-in enterprise SSID embeds the shared secret and listen port at
+    // push time; a change makes every such WLAN stale.
+    if cfg.enabled != previous.enabled
+        || cfg.shared_secret != previous.shared_secret
+        || cfg.listen_port != previous.listen_port
+        || cfg.server_ip != previous.server_ip
+    {
+        match st.wcfg.mark_builtin_radius_pending() {
+            Ok(0) => {}
+            Ok(n) => logx::system(format!(
+                "built-in RADIUS change queued {n} WTP(s) for a configuration push"
+            )),
+            Err(e) => logx::system(format!(
+                "built-in RADIUS change: failed to queue a configuration push: {e}"
+            )),
+        }
+    }
     logx::system(format!(
         "802.1X {} (provider {}, method {})",
         if cfg.enabled { "enabled" } else { "disabled" },
@@ -1855,11 +1961,28 @@ fn parse_security_policy(
     cipher: Option<&str>,
     pmf: Option<&str>,
     psk: Option<&str>,
+    radius: Option<&RadiusReq>,
+    existing: Option<&RadiusPolicy>,
 ) -> Result<SecurityPolicy, ApiError> {
     let akm = Akm::from_str(akm).ok_or_else(|| ApiError {
         status: StatusCode::BAD_REQUEST,
-        msg: format!("invalid akm '{akm}' (open|psk|psk-sae|sae)"),
+        msg: format!("invalid akm '{akm}' (open|psk|psk-sae|sae|dot1x|ft-dot1x)"),
     })?;
+    if akm == Akm::FtDot1x {
+        return Err(ApiError::bad_request(
+            "ft-dot1x is not supported yet (needs an AP-side PMK relay)",
+        ));
+    }
+    if akm.is_enterprise() && radius.is_none() {
+        return Err(ApiError::bad_request(
+            "an 802.1X akm requires a radius object",
+        ));
+    }
+    if !akm.is_enterprise() && radius.is_some() {
+        return Err(ApiError::bad_request(
+            "radius applies only to an 802.1X akm",
+        ));
+    }
     let cipher = match cipher {
         Some(c) => Cipher::from_str(c).ok_or_else(|| ApiError {
             status: StatusCode::BAD_REQUEST,
@@ -1874,25 +1997,161 @@ fn parse_security_policy(
         })?,
         None => Pmf::default(),
     };
-    let psk = if akm.secured() {
+    let psk = if akm.requires_psk() {
         let len = psk.map(str::len).unwrap_or(0);
         if !(8..=63).contains(&len) {
             return Err(ApiError {
                 status: StatusCode::BAD_REQUEST,
-                msg: "psk must be 8..63 characters for a secured network".into(),
+                msg: "psk must be 8..63 characters for a PSK network".into(),
             });
         }
         psk.map(str::to_string)
     } else {
         None
     };
-    Ok(SecurityPolicy {
+    let radius = match (akm.is_enterprise(), radius) {
+        (false, _) => None,
+        (true, Some(req)) => Some(parse_radius_policy(req, existing)?),
+        (true, None) => unreachable!("checked above"),
+    };
+    let policy = SecurityPolicy {
         akm,
         cipher,
         psk,
-        radius: None,
         pmf,
+        radius,
+    };
+    policy
+        .validate()
+        .map_err(|e| ApiError::bad_request(e.to_string()))?;
+    Ok(policy)
+}
+
+/// Build an enterprise RADIUS policy from a request, inheriting the stored
+/// secret when the client sends the mask or omits the field.
+fn parse_radius_policy(
+    req: &RadiusReq,
+    existing: Option<&RadiusPolicy>,
+) -> Result<RadiusPolicy, ApiError> {
+    let source = match req.source.as_deref() {
+        Some(s) => RadiusSource::from_str(s).ok_or_else(|| {
+            ApiError::bad_request(format!("invalid radius source '{s}' (builtin|external)"))
+        })?,
+        None => existing.map(|r| r.source).unwrap_or_default(),
+    };
+    // The built-in source resolves from dot1x_config at push time, so any
+    // stored endpoint or secret is meaningless.
+    if source == RadiusSource::Builtin {
+        return Ok(RadiusPolicy {
+            source,
+            auth_server: String::new(),
+            auth_port: existing.map(|r| r.auth_port).unwrap_or(1812),
+            acct_server: String::new(),
+            acct_port: 0,
+            secret: None,
+        });
+    }
+    let auth_server = req
+        .auth_server
+        .clone()
+        .or_else(|| existing.map(|r| r.auth_server.clone()))
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    let auth_port = req
+        .auth_port
+        .or_else(|| existing.map(|r| r.auth_port))
+        .unwrap_or(1812);
+    let acct_server = req
+        .acct_server
+        .clone()
+        .or_else(|| existing.map(|r| r.acct_server.clone()))
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    let acct_port = req
+        .acct_port
+        .or_else(|| existing.map(|r| r.acct_port))
+        .unwrap_or(0);
+    let secret = match req.secret.as_deref() {
+        Some(SECRET_MASK) | None => existing.and_then(|r| r.secret.clone()),
+        Some("") => None,
+        Some(v) => Some(v.to_string()),
+    };
+    Ok(RadiusPolicy {
+        source,
+        auth_server,
+        auth_port,
+        acct_server,
+        acct_port,
+        secret,
     })
+}
+
+/// Effective AP-side-plus-AC capability for one managed device.
+fn device_caps(st: &AppData, d: &crate::device::Device) -> crate::capability::DeviceCaps {
+    st.features.caps_for(
+        d.vendor.as_deref().unwrap_or(""),
+        d.model.as_deref().unwrap_or(""),
+        d.sw_version.as_deref().unwrap_or(""),
+    )
+}
+
+fn device_enterprise_ok(st: &AppData, d: &crate::device::Device) -> bool {
+    device_caps(st, d)
+        .effective(crate::capability::features::Feature::AkmEap)
+        .satisfied()
+}
+
+/// Refuse an enterprise WLAN when any AP in its deployment scope cannot
+/// express 802.1X. An uncharacterized AP fails closed. The message names the
+/// offending models so the operator can scope the SSID around them.
+fn enterprise_scope_gate(st: &AppData, scope: &Scope) -> Result<(), ApiError> {
+    let mut unsupported: Vec<String> = Vec::new();
+    for d in st.devices.list()?.into_iter().filter(|d| d.approved) {
+        if let Scope::Tier(t) = scope {
+            if !crate::capability::tier::evaluate(*t, &device_caps(st, &d)).met {
+                continue;
+            }
+        }
+        if !device_enterprise_ok(st, &d) {
+            unsupported.push(format!(
+                "{} {}",
+                d.vendor.as_deref().unwrap_or("unknown"),
+                d.model.as_deref().unwrap_or("?")
+            ));
+        }
+    }
+    unsupported.sort();
+    unsupported.dedup();
+    if unsupported.is_empty() {
+        Ok(())
+    } else {
+        Err(ApiError {
+            status: StatusCode::CONFLICT,
+            msg: format!(
+                "802.1X is not supported by AP(s) in this scope: {}",
+                unsupported.join(", ")
+            ),
+        })
+    }
+}
+
+/// A built-in RADIUS enterprise WLAN needs the AC's authenticator running with
+/// a shared secret; fail at save time rather than pushing an unusable SSID.
+fn builtin_radius_ready(st: &AppData) -> Result<(), ApiError> {
+    let cfg = st.dot1x.config()?;
+    if !cfg.enabled {
+        return Err(ApiError::bad_request(
+            "enable the 802.1X service before creating a built-in RADIUS SSID",
+        ));
+    }
+    if cfg.shared_secret.is_empty() {
+        return Err(ApiError::bad_request(
+            "the 802.1X service has no shared secret; set one first",
+        ));
+    }
+    Ok(())
 }
 
 /// Set-time compatibility caveats for a chosen policy: the floor and
@@ -1969,6 +2228,11 @@ struct GlobalWlanDto {
     client_count: u32,
     vlan_id: u32,
     rekey_period: u32,
+    /// Deployment scope: "all" or the tier id.
+    scope: String,
+    /// Tier id when `scope` names a tier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    scope_tier: Option<String>,
     /// Compatibility caveats; empty unless the set involved a trade-off.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     warnings: Vec<String>,
@@ -1987,6 +2251,11 @@ impl GlobalWlanDto {
             client_count: w.client_count,
             vlan_id: w.vlan_id,
             rekey_period: w.rekey_period,
+            scope: w.scope.as_str().to_string(),
+            scope_tier: match w.scope {
+                Scope::All => None,
+                Scope::Tier(t) => Some(t.as_str().to_string()),
+            },
             warnings,
         }
     }
@@ -2166,14 +2435,22 @@ fn clamp_client_limit(
 /// Materialize the global template into every approved WTP's per-AP rows and
 /// mark them pending (an AC-wide edit applies to all managed APs).
 fn propagate_global(st: &AppData) -> Result<(), ApiError> {
-    let macs: Vec<crate::device::Mac> = st
-        .devices
-        .list()?
-        .into_iter()
-        .filter(|d| d.approved)
-        .map(|d| d.mac)
-        .collect();
-    st.wcfg.materialize_all(&st.radios, &macs)?;
+    let mut macs: Vec<crate::device::Mac> = Vec::new();
+    let mut caps: HashMap<crate::device::Mac, crate::capability::DeviceCaps> = HashMap::new();
+    for d in st.devices.list()?.into_iter().filter(|d| d.approved) {
+        macs.push(d.mac);
+        caps.insert(
+            d.mac,
+            st.features.caps_for(
+                d.vendor.as_deref().unwrap_or(""),
+                d.model.as_deref().unwrap_or(""),
+                d.sw_version.as_deref().unwrap_or(""),
+            ),
+        );
+    }
+    st.wcfg.materialize_all_with(&st.radios, &macs, |g, m| {
+        caps.get(&m).map(|c| g.applies_to(c)).unwrap_or(true)
+    })?;
     Ok(())
 }
 
@@ -2257,6 +2534,8 @@ struct GlobalWlanReq {
     cipher: Option<String>,
     pmf: Option<String>,
     psk: Option<String>,
+    /// RADIUS endpoint for an enterprise akm.
+    radius: Option<RadiusReq>,
     #[serde(default = "serde_default_true")]
     wlan_enable: bool,
     #[serde(default)]
@@ -2269,6 +2548,27 @@ struct GlobalWlanReq {
     vlan_id: u32,
     #[serde(default)]
     rekey_period: u32,
+    /// "all" (default) or a tier id / the literal "tier" with `scope_tier`.
+    #[serde(default)]
+    scope: Option<String>,
+    #[serde(default)]
+    scope_tier: Option<String>,
+}
+
+/// Parse the requested deployment scope. `scope_tier` supplies the tier when
+/// `scope` is the literal "tier".
+fn parse_scope(scope: Option<&str>, tier: Option<&str>) -> Result<Scope, ApiError> {
+    match scope.unwrap_or("all").trim() {
+        "" | "all" => Ok(Scope::All),
+        "tier" => {
+            let t = tier
+                .and_then(Tier::from_str)
+                .ok_or_else(|| ApiError::bad_request("scope=tier requires a valid scope_tier"))?;
+            Ok(Scope::Tier(t))
+        }
+        other => Scope::from_str(other)
+            .ok_or_else(|| ApiError::bad_request(format!("invalid scope '{other}'"))),
+    }
 }
 
 async fn list_global_wlans(State(st): State<Arc<AppData>>) -> Result<Json<Vec<GlobalWlanDto>>, ApiError> {
@@ -2288,12 +2588,35 @@ async fn set_global_wlan(
     State(st): State<Arc<AppData>>,
     Json(req): Json<GlobalWlanReq>,
 ) -> Result<Json<GlobalWlanDto>, ApiError> {
+    let wlan_id = req.wlan_id.unwrap_or(1);
+    let existing = st.wcfg.get_global_wlan(req.band, wlan_id)?;
+    // An edit that omits both scope fields keeps the stored scope instead of
+    // silently resetting a tier-scoped SSID to all APs.
+    let scope = match (req.scope.as_deref(), req.scope_tier.as_deref()) {
+        (None, None) => existing.as_ref().map(|w| w.scope).unwrap_or(Scope::All),
+        _ => parse_scope(req.scope.as_deref(), req.scope_tier.as_deref())?,
+    };
+    let existing_radius = existing
+        .as_ref()
+        .and_then(|w| w.security.radius.as_ref());
     let security = parse_security_policy(
         &req.akm,
         req.cipher.as_deref(),
         req.pmf.as_deref(),
         req.psk.as_deref(),
+        req.radius.as_ref(),
+        existing_radius,
     )?;
+    if security.akm.is_enterprise() {
+        if security
+            .radius
+            .as_ref()
+            .is_some_and(|r| r.source == RadiusSource::Builtin)
+        {
+            builtin_radius_ready(&st)?;
+        }
+        enterprise_scope_gate(&st, &scope)?;
+    }
     let mut warnings = policy_warnings(&st, &security);
     let (client_count, limit_warning) = clamp_client_limit(fleet_client_range(&st)?, req.client_count);
     warnings.extend(limit_warning);
@@ -2314,7 +2637,7 @@ async fn set_global_wlan(
     }
     let w = GlobalWlan {
         band: req.band,
-        wlan_id: req.wlan_id.unwrap_or(1),
+        wlan_id,
         ssid: req.ssid,
         security: security.clone(),
         wlan_enable: req.wlan_enable,
@@ -2323,6 +2646,7 @@ async fn set_global_wlan(
         client_count,
         vlan_id: req.vlan_id,
         rekey_period: req.rekey_period,
+        scope,
     };
     st.wcfg.set_global_wlan(&w)?;
     propagate_global(&st)?;
@@ -2387,6 +2711,180 @@ async fn recommend_security(
             crate::fleet::Level::Error => "error",
         },
         messages: rec.assessment.messages,
+    }))
+}
+
+#[derive(Deserialize)]
+struct RoamingPlanQuery {
+    ssid: Option<String>,
+    tier: Option<String>,
+    mode: Option<String>,
+    security: Option<String>,
+    pmf: Option<String>,
+    ft: Option<String>,
+    scope: Option<String>,
+    scope_tier: Option<String>,
+}
+
+#[derive(Serialize)]
+struct RoamingReasonDto {
+    code: &'static str,
+    message: String,
+}
+
+impl From<&ReasonCode> for RoamingReasonDto {
+    fn from(r: &ReasonCode) -> Self {
+        RoamingReasonDto {
+            code: r.code(),
+            message: r.message(),
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct RoamingFeatureDto {
+    feature: &'static str,
+    level: &'static str,
+}
+
+#[derive(Serialize)]
+struct RoamingMemberDto {
+    mac: String,
+    vendor: String,
+    model: String,
+    version: String,
+    eligible: bool,
+    included: bool,
+    degraded_by: Vec<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    trigger: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ft: Option<&'static str>,
+    reasons: Vec<RoamingReasonDto>,
+    effective: Vec<RoamingFeatureDto>,
+}
+
+#[derive(Serialize)]
+struct RoamingExcludedDto {
+    mac: String,
+    reasons: Vec<RoamingReasonDto>,
+}
+
+#[derive(Serialize)]
+struct RoamingSsidDto {
+    ssid: String,
+    tier: &'static str,
+    included: Vec<String>,
+    excluded: Vec<RoamingExcludedDto>,
+}
+
+#[derive(Serialize)]
+struct RoamingPlanDto {
+    tier: &'static str,
+    mode: &'static str,
+    members: Vec<RoamingMemberDto>,
+    ssid: RoamingSsidDto,
+    warnings: Vec<String>,
+}
+
+fn parse_or<T>(
+    value: Option<&str>,
+    default: T,
+    what: &str,
+    parse: impl Fn(&str) -> Option<T>,
+) -> Result<T, ApiError> {
+    match value {
+        None => Ok(default),
+        Some(v) => parse(v).ok_or_else(|| ApiError::bad_request(format!("invalid {what} '{v}'"))),
+    }
+}
+
+/// Dry-run roaming plan: classify every approved AP against a tier and SSID
+/// intent. No configuration is written and no wire action is sent.
+async fn roaming_plan(
+    State(st): State<Arc<AppData>>,
+    Query(q): Query<RoamingPlanQuery>,
+) -> Result<Json<RoamingPlanDto>, ApiError> {
+    let tier = parse_or(q.tier.as_deref(), Tier::T1Responsive, "tier", Tier::from_str)?;
+    let mode = parse_or(q.mode.as_deref(), FleetMode::BestEffort, "mode", FleetMode::from_str)?;
+    let security = parse_or(
+        q.security.as_deref(),
+        SsidSecurity::Psk,
+        "security",
+        SsidSecurity::from_str,
+    )?;
+    let pmf = parse_or(q.pmf.as_deref(), Pmf::Capable, "pmf", Pmf::from_str)?;
+    let ft = parse_or(q.ft.as_deref(), TriState::Auto, "ft", TriState::from_str)?;
+    let scope = parse_scope(q.scope.as_deref(), q.scope_tier.as_deref())?;
+    let intent = SsidIntent {
+        ssid: q.ssid.unwrap_or_else(|| "miniac".into()),
+        tier,
+        security,
+        pmf,
+        ft,
+        scope,
+    };
+    let members: Vec<FleetMember> = st
+        .devices
+        .list()?
+        .into_iter()
+        .filter(|d| d.approved)
+        .map(|d| FleetMember {
+            mac: d.mac,
+            vendor: d.vendor.unwrap_or_default(),
+            model: d.model.unwrap_or_default(),
+            version: d.sw_version.unwrap_or_default(),
+        })
+        .collect();
+    let plan = plan_fleet(&st.features, &intent, mode, &members);
+
+    Ok(Json(RoamingPlanDto {
+        tier: plan.tier.as_str(),
+        mode: plan.mode.as_str(),
+        members: plan
+            .members
+            .into_iter()
+            .map(|p| RoamingMemberDto {
+                mac: device::mac_to_str(p.mac),
+                vendor: p.vendor,
+                model: p.model,
+                version: p.version,
+                eligible: p.eligible,
+                included: p.included,
+                degraded_by: p.degraded_by.iter().map(|f| f.as_str()).collect(),
+                trigger: p.trigger.map(|f| f.as_str()),
+                ft: p.ft.map(|f| f.as_str()),
+                reasons: p.reasons.iter().map(RoamingReasonDto::from).collect(),
+                effective: p
+                    .effective
+                    .iter()
+                    .map(|(f, l)| RoamingFeatureDto {
+                        feature: f.as_str(),
+                        level: l.as_str(),
+                    })
+                    .collect(),
+            })
+            .collect(),
+        ssid: RoamingSsidDto {
+            ssid: plan.ssid.ssid,
+            tier: plan.ssid.tier.as_str(),
+            included: plan
+                .ssid
+                .included
+                .iter()
+                .map(|m| device::mac_to_str(*m))
+                .collect(),
+            excluded: plan
+                .ssid
+                .excluded
+                .into_iter()
+                .map(|(m, reasons)| RoamingExcludedDto {
+                    mac: device::mac_to_str(m),
+                    reasons: reasons.iter().map(RoamingReasonDto::from).collect(),
+                })
+                .collect(),
+        },
+        warnings: plan.warnings,
     }))
 }
 
@@ -2911,6 +3409,7 @@ mod tests {
             Arc::new(WtpCmdRegistry::new()),
             Arc::new(WirelessConfigStore::new(db.clone())),
             Arc::new(ProductCapsStore::new(db.clone())),
+            Arc::new(FeatureRegistry::from_db(&db).unwrap()),
         ))
     }
 
@@ -3505,6 +4004,7 @@ mod tests {
             "ssid": "minimac",
             "akm": "psk-sae",
             "cipher": "ccmp",
+            "pmf": "capable",
             "psk": "person0finterest"
         })
         .to_string();
@@ -3527,7 +4027,7 @@ mod tests {
         assert_eq!(wlans[0].ssid, "minimac");
         assert_eq!(wlans[0].security.akm, Akm::PskSae);
         assert_eq!(wlans[0].security.cipher, Cipher::Ccmp);
-        assert_eq!(wlans[0].security.pmf, Pmf::Disabled);
+        assert_eq!(wlans[0].security.pmf, Pmf::Capable);
         assert_eq!(wlans[0].security.psk.as_deref(), Some("person0finterest"));
         // Omitted record fields fall back to the DB defaults: record up,
         // SSID visible, no isolation/limit/vlan/rekey.
@@ -3653,6 +4153,105 @@ mod tests {
             )
             .await
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn roaming_plan_reports_per_ap_verdicts() {
+        let state = test_state();
+        let mac = [1, 2, 3, 4, 5, 6];
+        state
+            .devices
+            .register(
+                mac,
+                Some("10.0.0.9"),
+                None,
+                Some("acme"),
+                Some("ap-basic"),
+                "discovery",
+            )
+            .unwrap();
+        state.devices.approve(mac).unwrap();
+        let app = router(state);
+
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/roaming/plan?tier=t1_responsive&mode=best_effort&scope=all")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        let plan: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(plan["tier"], "t1_responsive");
+        assert_eq!(plan["members"][0]["mac"], "01:02:03:04:05:06");
+        // An uncharacterized AP is not proven FIT-usable, so T1 is not met;
+        // BestEffort still keeps it in the single SSID.
+        assert_eq!(plan["members"][0]["eligible"], false);
+        assert!(plan["members"][0].get("trigger").is_none());
+        assert_eq!(
+            plan["members"][0]["reasons"][0]["code"],
+            "tier_not_met"
+        );
+        assert_eq!(plan["ssid"]["included"][0], "01:02:03:04:05:06");
+        assert!(plan["ssid"]["excluded"].as_array().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn enterprise_wlan_is_gated_by_radius_readiness_and_capability() {
+        let state = test_state();
+        let mac = [1, 2, 3, 4, 5, 6];
+        state
+            .devices
+            .register(mac, Some("10.0.0.9"), None, None, None, "discovery")
+            .unwrap();
+        state.devices.approve(mac).unwrap();
+        let app = router(state.clone());
+        let post = |body: serde_json::Value| {
+            app.clone().oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/wcfg/global/wlan")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+        };
+        let enterprise = |radius: serde_json::Value| {
+            serde_json::json!({
+                "band": 1, "wlan_id": 4, "ssid": "corp",
+                "akm": "dot1x", "cipher": "ccmp", "pmf": "capable", "radius": radius
+            })
+        };
+
+        // Built-in RADIUS with the 802.1X service disabled is refused early.
+        let res = post(enterprise(serde_json::json!({ "source": "builtin" })))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+
+        let mut cfg = state.dot1x.config().unwrap();
+        cfg.enabled = true;
+        cfg.shared_secret = "radius-secret".into();
+        state.dot1x.set_config(&cfg).unwrap();
+
+        // The approved AP is uncharacterized, so 802.1X fails closed.
+        let res = post(enterprise(serde_json::json!({ "source": "builtin" })))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::CONFLICT);
+        assert!(state.wcfg.get_global_wlan(1, 4).unwrap().is_none());
+
+        // Non-enterprise SSIDs are unaffected.
+        let res = post(serde_json::json!({
+            "band": 1, "wlan_id": 1, "ssid": "corp", "akm": "psk",
+            "cipher": "ccmp", "psk": "passphrase0"
+        }))
+        .await
+        .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
     }
 
     #[tokio::test]

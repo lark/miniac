@@ -13,11 +13,8 @@
 //! (1024).
 //!
 //! Only the forms needed to bring a WLAN up are implemented here. The private
-//! RRM parameters (802.11k/r/v) are documented in
-//! `.trae/records/20261110-171527-rg-ap120-a-80211krv支持与载荷分析.md`; the
-//! LED, firmware-upgrade and radio/WLAN mappings in
-//! `.trae/records/20261110-165347-rg-ap120-a-capwap固件逆向与元素分析.md`
-//! §9-§13 and §18.
+//! RRM parameters (802.11k/r/v) are recorded in `data/roaming_caps.txt` under
+//! the `ruijie` rows; the element layouts are described next to each builder.
 //!
 //! Deliberately absent, because the firmware exposes no safe carrier:
 //! client limit / client isolation (no CAPWAP element or VSP) and WEP/WAPI

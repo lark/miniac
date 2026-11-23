@@ -28,7 +28,10 @@ not been verified.
 - DTLS control channel with static-RSA cipher suites, automatic per-vendor
   identity selection and out-of-box default certificates
 - Vendor-aware framing and private message elements: RFC 5415, H3C, TP-Link and Ruijie
-- WLAN and radio configuration with AC-wide templates plus per-AP overrides
+- WLAN and radio configuration with AC-wide templates, per-SSID deployment
+  scope (all APs or an experience tier), per-AP overrides, and enterprise
+  (802.1X) policies with built-in or external RADIUS, gated by each AP's
+  effective capability
 - Firmware upload and upgrade (H3C, TP-Link and Ruijie image formats)
 - Client station tracking, forced disconnect, AP reset/disable and LED control
 - Embedded web UI and REST API: loopback-only plaintext HTTP, optional HTTPS,
@@ -294,6 +297,7 @@ The UI is served from `/`; the REST API lives under `/api`:
 - `GET|POST /api/firmware`, `POST /api/devices/{mac}/upgrade`
 - `POST /api/devices/{mac}/config-update`, `/reset`, `/disable`
 - `GET /api/wcfg`, `PUT /api/wcfg/global/radio/{band}`, `POST /api/wcfg/commit`
+- `GET /api/roaming/plan` (dry-run capability plan)
 - `GET /api/events`
 - `GET|PUT /api/dot1x`, `GET|POST /api/dot1x/users`, `DELETE /api/dot1x/users/{username}`
 - `GET|POST /api/dot1x/ssids`, `DELETE /api/dot1x/ssids/{ssid}`
@@ -350,8 +354,8 @@ Build, test and repository layout notes are in
   other listed models and vendors are experimental.
 - DTLS is server-only; static RSA provides no forward secrecy. Both are
   constraints of the tested firmware, not preferences.
-- Protocol models for 802.11k/v/r roaming and RSN policy are present but not yet
-  wired into the live configuration path.
+- Roaming capability planning is available as a dry run
+  (`GET /api/roaming/plan`); roaming settings are not pushed to APs yet.
 - The 802.1X authenticator and PKI are API-managed: the embedded UI does not
   cover them, and the AC does not push per-SSID 802.1X/AAA settings to APs yet.
 - Plaintext HTTP is loopback-only; any off-loopback listener requires HTTPS and

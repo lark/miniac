@@ -1,0 +1,150 @@
+# roaming_caps -- FIT-mode usability of 802.11k/v/r, PMK and steering.
+#
+# Authored adaptation data, embedded into the binary and imported into the
+# `product_features` table on every initialization. This table is separate from
+# `product_caps` (AKM/cipher/PMF bit sets): a five-valued SupportLevel cannot be
+# represented as a bitmask.
+#
+# Capability standard: a feature counts only if it is usable in FIT mode, i.e.
+#   - Native     : on by default in FIT, no AC action needed;
+#   - AcAssisted : AP supports it, but the AC must push the switch/parameters;
+#   - ConfigOnly : local configuration only; FIT/AC cannot enable it (unusable);
+#   - RequiresDataPlane / Unsupported: unusable.
+# A driver/SDK primitive with no FIT path is Unsupported, not a capability.
+#
+# Record format, one per line, '|'-separated (7 fields):
+#   vendor | model | version | feature | level | evidence | notes
+#     vendor  : profile token (h3c | tplink | ruijie | rfc)
+#     model   : device model; empty = any model of the vendor
+#     version : firmware/hardware version; empty = any version
+#     feature : lowercase dotted id (see src/capability/features.rs)
+#     level   : native | ac_assisted | config_only | requires_data_plane |
+#               unsupported
+#     evidence: where the fact came from
+#     notes   : free text; may contain '|' (last field)
+#
+# Lookup order: (vendor, model, version) -> (vendor, model, "") ->
+# (vendor, "", ""); the most specific row wins per feature. A missing row means
+# UNCHARACTERIZED, not "unsupported"; uncharacterized is not FIT-proven.
+
+# --- H3C AX60/M60 -----------------------------------------------------------
+# FIT configuration surface has no 11k/11v switch; 11r rides the mtype 6
+# fe0c/fe1a/fe1b elements at join and the mtype 29/33 setters at runtime
+# (PSK only). The AX60 has no 802.1X in FIT mode and no FT-SAE.
+# RSSI thresholds and band navigation are already pushed by the AC (fe0c/fe1a/
+# fe1b and optional fe31), so those two are FIT-usable.
+h3c | ax60 | | rrm.capability_ie | config_only | CAPWAP config surface has no 11k switch | AP supports RRM but FIT cannot enable it
+h3c | ax60 | | rrm.neighbor_report | config_only | CAPWAP config surface has no 11k switch | not enabled by this AC
+h3c | ax60 | | btm.ap_local | unsupported | FIT config has no 11v element | -
+h3c | ax60 | | btm.ac_assisted | unsupported | no forwarding-plane action frames | -
+h3c | ax60 | | ft.psk | ac_assisted | mtype 29/33 11r script | AC pushes via mtype 29/33
+h3c | ax60 | | ft.eap | unsupported | FIT build has no 802.1X | -
+h3c | ax60 | | ft.sae | unsupported | no FT-SAE AKM | -
+h3c | ax60 | | ft.mdid | config_only | mtype 29/33 carries no MDID element | AP-local default only
+h3c | ax60 | | pmk.none | native | no PMK relay in FIT mode | FT-PSK derives locally
+h3c | ax60 | | akm.psk | native | ssid_enc 4/6 | -
+h3c | ax60 | | akm.sae | native | ssid_enc 6 mixed WPA2/WPA3 | only as a transition mode
+h3c | ax60 | | akm.eap | unsupported | FIT build has no 802.1X | -
+h3c | ax60 | | akm.ft_psk | ac_assisted | 11r script | AC must enable 11r
+h3c | ax60 | | akm.ft_eap | unsupported | FIT build has no 802.1X | -
+h3c | ax60 | | akm.ft_sae | unsupported | no FT-SAE AKM | -
+h3c | ax60 | | cipher.ccmp | native | wpa_key_type 2 | -
+h3c | ax60 | | pmf.capable | native | WPA2/WPA3 mixed mode | the 11r script turns PMF off
+h3c | ax60 | | pmf.required | config_only | no PMF-required switch; WPA2/WPA3 mixed mode only | requiring PMF would lock out WPA2 stations
+h3c | ax60 | | steer.rssi_kick | ac_assisted | fe0c/fe1a/fe1b thresholds sent by the AC | configured by [h3c] roaming/roaming_rssi/dot11r
+h3c | ax60 | | steer.band_steer | ac_assisted | fe31 band navigation | enabled when [h3c] band_navigation != 0
+
+# --- TP-Link AP1300GI -------------------------------------------------------
+# 11k/v and 11r are carried in the smart-roam payload (element 87). FT-EAP is
+# not usable in FIT mode: the AP needs the AC to relay PMK vendor messages and
+# miniac has no relay sender. No WPA3/PMF on this model.
+tplink | ap1300gi | | rrm.capability_ie | ac_assisted | WLAN configuration carries RM capabilities | sent via smart-roam
+tplink | ap1300gi | | rrm.neighbor_report | ac_assisted | AP-local RRM engine | AC must enable it
+tplink | ap1300gi | | rrm.beacon_report.active | ac_assisted | AP-local measurement engine | AC must enable it
+tplink | ap1300gi | | btm.ap_local | ac_assisted | WLAN configuration carries 11v | AC must push 11v
+tplink | ap1300gi | | ft.psk | ac_assisted | WLAN configuration carries 11r | AC must push 11r
+tplink | ap1300gi | | ft.eap | unsupported | FT-EAP needs PMK relay; miniac has no relay sender | keep Not Implemented
+tplink | ap1300gi | | ft.sae | unsupported | no WPA3/FT-SAE | -
+tplink | ap1300gi | | pmk.ac_relay | ac_assisted | PMK request/inform relayed by the AC | no relay sender in miniac yet
+tplink | ap1300gi | | akm.psk | native | private 9 auth=2 | -
+tplink | ap1300gi | | akm.eap | native | AP WLAN supports WPA2-Enterprise | no AC encoder: private 9 is PSK-only (auth=2)
+tplink | ap1300gi | | akm.ft_psk | ac_assisted | 11r | AC must enable 11r
+tplink | ap1300gi | | akm.ft_eap | unsupported | FT-EAP needs PMK relay; miniac has no relay sender | keep Not Implemented
+tplink | ap1300gi | | akm.sae | unsupported | no WPA3 | -
+tplink | ap1300gi | | akm.ft_sae | unsupported | no FT-SAE | -
+tplink | ap1300gi | | cipher.ccmp | native | private 9 cipher=2 | -
+tplink | ap1300gi | | pmf.capable | unsupported | no WPA3/PMF | -
+tplink | ap1300gi | | pmf.required | unsupported | no WPA3/PMF | -
+tplink | ap1300gi | | steer.rssi_kick | ac_assisted | steer thresholds in the WLAN model | sent via smart-roam
+
+# --- TP-Link 7AP3602HI ------------------------------------------------------
+# Same smart-roam carrier as AP1300GI (vendor payload type 0x57) but with
+# WPA3/PMF. The 36-byte payload layout is assumed identical to element 87 and
+# still needs on-device validation for this generation.
+tplink | 7ap3602hi | | rrm.capability_ie | ac_assisted | WLAN configuration carries RM capabilities | sent via smart-roam
+tplink | 7ap3602hi | | rrm.neighbor_report | ac_assisted | AP-local RRM engine | AC must enable it
+tplink | 7ap3602hi | | rrm.beacon_report.active | ac_assisted | AP-local measurement engine | AC must enable it
+tplink | 7ap3602hi | | btm.ap_local | ac_assisted | WLAN configuration carries 11v | AC must push 11v
+tplink | 7ap3602hi | | ft.psk | ac_assisted | WLAN configuration carries 11r | AC must push 11r
+tplink | 7ap3602hi | | ft.eap | unsupported | FT-EAP needs PMK relay; miniac has no relay sender | keep Not Implemented
+tplink | 7ap3602hi | | ft.sae | ac_assisted | WPA3-SAE with FT | 11r switch; FT-SAE AKM not explicitly pushed, verify on device
+tplink | 7ap3602hi | | pmk.ac_relay | ac_assisted | PMK request/inform relayed by the AC | no relay sender in miniac yet
+tplink | 7ap3602hi | | akm.psk | native | WLAN configuration | -
+tplink | 7ap3602hi | | akm.eap | native | WLAN profile carries the AKM selector | no AC encoder: private 9 is PSK-only
+tplink | 7ap3602hi | | akm.ft_psk | ac_assisted | 11r | AC must enable 11r
+tplink | 7ap3602hi | | akm.ft_eap | unsupported | FT-EAP needs PMK relay; miniac has no relay sender | keep Not Implemented
+tplink | 7ap3602hi | | akm.sae | native | WPA3-SAE | -
+tplink | 7ap3602hi | | akm.ft_sae | ac_assisted | FT-SAE | 11r switch; FT-SAE AKM not explicitly pushed, verify on device
+tplink | 7ap3602hi | | cipher.ccmp | native | WLAN configuration | -
+tplink | 7ap3602hi | | pmf.capable | native | WPA3-capable | -
+tplink | 7ap3602hi | | pmf.required | native | WPA3-capable | -
+tplink | 7ap3602hi | | steer.rssi_kick | ac_assisted | steer thresholds in the WLAN model | sent via smart-roam
+
+# --- Ruijie RG-AP120-A ------------------------------------------------------
+# 11v needs the data plane (not planned). FT-SHA256 AKMs are absent, so PMF
+# Required + FT must disable FT. PMK uses over-the-DS / local R0KH.
+ruijie | rg-ap120-a | | rrm.capability_ie | config_only | capability bit mapping uncalibrated | no AC push path
+ruijie | rg-ap120-a | | rrm.neighbor_report | config_only | AP-local RRM; no AC push path | -
+ruijie | rg-ap120-a | | btm.ap_local | requires_data_plane | 11v needs the forwarding plane | not pushed
+ruijie | rg-ap120-a | | btm.ac_assisted | requires_data_plane | action frames need the data plane | not pushed
+ruijie | rg-ap120-a | | ft.psk | config_only | dot11r is local-CLI only; 0x13EB is RIPT PMK sync | no AC path
+ruijie | rg-ap120-a | | ft.eap | config_only | 11r with 802.1X is local-CLI only | no AC path
+ruijie | rg-ap120-a | | ft.sae | unsupported | no FT-SAE AKM | -
+ruijie | rg-ap120-a | | pmk.over_ds | config_only | over-the-DS R0KH/R1KH is local-CLI only | no AC path
+ruijie | rg-ap120-a | | pmk.local | config_only | local R0KH/R1KH is local-CLI only | no AC path
+ruijie | rg-ap120-a | | akm.psk | native | RSN IE via element 1029 | -
+ruijie | rg-ap120-a | | akm.eap | native | RSN IE (element 1029) is passed through | no AC encoder: this AC emits PSK/SAE suites
+ruijie | rg-ap120-a | | akm.ft_psk | config_only | FT AKM from AC is ignored; local-CLI only | no AC path
+ruijie | rg-ap120-a | | akm.ft_eap | config_only | FT AKM from AC is ignored; local-CLI only | no AC path
+ruijie | rg-ap120-a | | akm.ft_psk_sha256 | unsupported | AKM table has no FT-*-SHA256 | -
+ruijie | rg-ap120-a | | akm.ft_eap_sha256 | unsupported | AKM table has no FT-*-SHA256 | -
+ruijie | rg-ap120-a | | akm.sae | unsupported | no WPA3-SAE | -
+ruijie | rg-ap120-a | | akm.ft_sae | unsupported | no FT-SAE | -
+ruijie | rg-ap120-a | | cipher.ccmp | native | RSN IE | -
+ruijie | rg-ap120-a | | pmf.capable | native | 802.11w | -
+ruijie | rg-ap120-a | | pmf.required | native | 802.11w | conflicts with FT when FT-SHA256 is absent
+ruijie | rg-ap120-a | | steer.rssi_kick | ac_assisted | 0x0083/0x0084 RSSI steer | AC must push; no sender in miniac yet
+
+# --- Ruijie RG-AP1920 -------------------------------------------------------
+# Same as AP120-A plus FT-SAE.
+ruijie | rg-ap1920 | | rrm.capability_ie | config_only | capability bit mapping uncalibrated | no AC push path
+ruijie | rg-ap1920 | | rrm.neighbor_report | config_only | AP-local RRM; no AC push path | -
+ruijie | rg-ap1920 | | btm.ap_local | requires_data_plane | 11v needs the forwarding plane | not pushed
+ruijie | rg-ap1920 | | btm.ac_assisted | requires_data_plane | action frames need the data plane | not pushed
+ruijie | rg-ap1920 | | ft.psk | config_only | dot11r is local-CLI only; 0x13EB is RIPT PMK sync | no AC path
+ruijie | rg-ap1920 | | ft.eap | config_only | 11r with 802.1X is local-CLI only | no AC path
+ruijie | rg-ap1920 | | ft.sae | config_only | FT-SAE is local-CLI only | no AC path
+ruijie | rg-ap1920 | | pmk.over_ds | config_only | over-the-DS R0KH/R1KH is local-CLI only | no AC path
+ruijie | rg-ap1920 | | pmk.local | config_only | local R0KH/R1KH is local-CLI only | no AC path
+ruijie | rg-ap1920 | | akm.psk | native | RSN IE via element 1029 | -
+ruijie | rg-ap1920 | | akm.eap | native | RSN IE (element 1029) is passed through | no AC encoder: this AC emits PSK/SAE suites
+ruijie | rg-ap1920 | | akm.ft_psk | config_only | FT AKM from AC is ignored; local-CLI only | no AC path
+ruijie | rg-ap1920 | | akm.ft_eap | config_only | FT AKM from AC is ignored; local-CLI only | no AC path
+ruijie | rg-ap1920 | | akm.ft_psk_sha256 | unsupported | AKM table has no FT-*-SHA256 | -
+ruijie | rg-ap1920 | | akm.ft_eap_sha256 | unsupported | AKM table has no FT-*-SHA256 | -
+ruijie | rg-ap1920 | | akm.sae | native | WPA3-SAE | -
+ruijie | rg-ap1920 | | akm.ft_sae | config_only | FT-SAE from AC is ignored; local-CLI only | no AC path
+ruijie | rg-ap1920 | | cipher.ccmp | native | RSN IE | -
+ruijie | rg-ap1920 | | pmf.capable | native | 802.11w | -
+ruijie | rg-ap1920 | | pmf.required | native | 802.11w | -
+ruijie | rg-ap1920 | | steer.rssi_kick | ac_assisted | 0x0083/0x0084 RSSI steer | AC must push; no sender in miniac yet

@@ -153,8 +153,8 @@ pub struct ProductCaps {
 }
 
 /// The adaptation-time capability text, embedded so initialization can import it
-/// without a live network. See `data/product_caps.txt` for the format.
-pub const PRODUCT_CAPS_TEXT: &str = include_str!("../data/product_caps.txt");
+/// without a live network. See `data/security_caps.txt` for the format.
+pub const SECURITY_CAPS_TEXT: &str = include_str!("../data/security_caps.txt");
 
 /// Parse the capability text into rows. One record per line,
 /// `vendor | model | version | akm | cipher | pmf | limits | source | notes`,
@@ -171,7 +171,7 @@ pub fn parse_product_caps(text: &str) -> Result<Vec<ProductCaps>> {
         let f: Vec<&str> = line.splitn(9, '|').map(str::trim).collect();
         if f.len() < 9 {
             anyhow::bail!(
-                "product_caps.txt line {}: expected 9 '|'-separated fields, got {}",
+                "security_caps.txt line {}: expected 9 '|'-separated fields, got {}",
                 n + 1,
                 f.len()
             );
@@ -181,13 +181,13 @@ pub fn parse_product_caps(text: &str) -> Result<Vec<ProductCaps>> {
             model: f[1].to_string(),
             version: f[2].to_string(),
             akm_mask: akm_mask_from_list(f[3])
-                .map_err(|e| anyhow::anyhow!("product_caps.txt line {}: {e}", n + 1))?,
+                .map_err(|e| anyhow::anyhow!("security_caps.txt line {}: {e}", n + 1))?,
             cipher_mask: cipher_mask_from_list(f[4])
-                .map_err(|e| anyhow::anyhow!("product_caps.txt line {}: {e}", n + 1))?,
+                .map_err(|e| anyhow::anyhow!("security_caps.txt line {}: {e}", n + 1))?,
             pmf_mask: pmf_mask_from_list(f[5])
-                .map_err(|e| anyhow::anyhow!("product_caps.txt line {}: {e}", n + 1))?,
+                .map_err(|e| anyhow::anyhow!("security_caps.txt line {}: {e}", n + 1))?,
             client_range: client_range_from_limits(f[6])
-                .map_err(|e| anyhow::anyhow!("product_caps.txt line {}: {e}", n + 1))?,
+                .map_err(|e| anyhow::anyhow!("security_caps.txt line {}: {e}", n + 1))?,
             source: f[7].to_string(),
             notes: f[8].to_string(),
         });
@@ -712,18 +712,47 @@ mod tests {
 
     #[test]
     fn product_caps_text_parses_expected_masks() {
-        let caps = parse_product_caps(PRODUCT_CAPS_TEXT).unwrap();
-        let h3c = caps.iter().find(|c| c.vendor == "h3c").expect("h3c row");
+        let caps = parse_product_caps(SECURITY_CAPS_TEXT).unwrap();
+        let vendor = |name: &str| {
+            caps.iter()
+                .find(|c| c.vendor == name && c.model.is_empty())
+                .unwrap_or_else(|| panic!("{name} vendor row"))
+        };
+        let h3c = vendor("h3c");
         assert_eq!(h3c.akm_mask, 0b0111); // open|psk|psk-sae
         assert_eq!(h3c.cipher_mask, 0b0111); // tkip|ccmp|tkip+ccmp
         assert_eq!(h3c.pmf_mask, 0); // uncharacterized
         assert_eq!(h3c.client_range, Some(ClientRange { min: 0, max: 32 }));
-        let tl = caps.iter().find(|c| c.vendor == "tplink").expect("tplink row");
+        let tl = vendor("tplink");
         assert_eq!(tl.akm_mask, 0b0011); // open|psk
         assert_eq!(tl.cipher_mask, 0b0010); // ccmp
         assert_eq!(tl.client_range, Some(ClientRange { min: 1, max: 100 }));
-        assert_eq!(tl.model, "");
         assert_eq!(tl.version, "");
+
+        // Device rows narrow the vendor fallback (same masks for the AX60).
+        let ax60 = caps.iter().find(|c| c.model == "ax60").expect("ax60 row");
+        assert_eq!((ax60.akm_mask, ax60.cipher_mask), (0b0111, 0b0111));
+        assert_eq!(ax60.pmf_mask, 0b011); // can be off, or capable
+        assert_eq!(ax60.client_range, Some(ClientRange { min: 0, max: 32 }));
+        let ap = caps
+            .iter()
+            .find(|c| c.model == "ap1300gi")
+            .expect("ap1300gi row");
+        assert_eq!((ap.akm_mask, ap.cipher_mask), (0b0011, 0b0010));
+        assert_eq!(ap.pmf_mask, 0b001); // PMF cannot be enabled
+        let ap120 = caps
+            .iter()
+            .find(|c| c.model == "rg-ap120-a")
+            .expect("rg-ap120-a row");
+        assert_eq!(ap120.akm_mask, 0b0011); // open|psk
+        assert_eq!(ap120.pmf_mask, 0b111);
+        assert_eq!(ap120.client_range, None);
+        let ap1920 = caps
+            .iter()
+            .find(|c| c.model == "rg-ap1920")
+            .expect("rg-ap1920 row");
+        assert_eq!(ap1920.akm_mask, 0b1011); // open|psk|sae
+        assert_eq!(ap1920.pmf_mask, 0b111);
     }
 
     #[test]
