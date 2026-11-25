@@ -20,7 +20,7 @@
 | 11 | WMM | Wi-Fi multimedia QoS switch | Not implemented (the QoS bit in Add WLAN is fixed at 0) | Not implemented |
 | 12 | Client limit | **Per radio** maximum associated clients, 1–100 | What exists is the **per SSID** `client_count` (H3C ≤32, TP-Link u16) | Different semantics; per-radio not implemented |
 | 13 | Wireless client admission | Signal-based admission control | Not implemented | Not implemented |
-| 14 | RSSI threshold | -95 to -40 dBm, default -60 | Not implemented; `roaming.rs` only has an 802.11k/v/r policy model, no RSSI threshold | Not implemented |
+| 14 | RSSI threshold | -95 to -40 dBm, default -60 | Global roaming policy models `rssi`/`kick_rssi` and 11k/v/r and pushes them to H3C/TP-Link; per-radio admission thresholds are not modeled | Partially implemented |
 | 15 | Difference threshold | 3–24 dB, default 6 | Not implemented | Not implemented |
 | 16 | Weak signal restriction | Reject new clients below the threshold | Not implemented | Not implemented |
 | 17 | Weak signal kick-out | Disconnect already-associated weak-signal clients | Not implemented (H3C has `kickmac`, but it is not wired in) | Not implemented |
@@ -63,7 +63,9 @@ Evidence from:
 - Maximum clients per SSID (H3C ≤32, TP-Link via WLAN parameters/u16; same semantics, different range).
 - SSID broadcast/isolation/VLAN/security (already implemented).
 - Weak-signal admission/kick-out, roaming RSSI threshold (explicitly supported by H3C; TP-Link's page has corresponding items too).
-- Band steering (H3C `0xfe31`; whether TP-Link's "online client steering" is the same mechanism is unconfirmed).
+- Band steering: H3C `0xfe31` (RSSI band navigation), TP-Link private 58
+  (client-count based: 5G client threshold / difference / max failures). Both
+  follow the global roaming policy's `band_steer` switch.
 
 Only TP-Link explicitly exposes: WMM, Airtime, DCS period/utilization/tolerance parameters, per-radio client limit, difference threshold.
 
@@ -75,11 +77,11 @@ The common subset from section 3 is now wired end to end for both vendors: `H3cR
 
 1. **Per-radio client limit**: only the per-SSID `client_count` exists (H3C ≤32, TP-Link u16); the page's per-radio 1–100 limit has no model field, API or UI. Reusing the per-SSID field would cause semantic confusion.
 2. **WMM / Airtime / DCS parameters**: no DB, API or UI fields; DCS is still limited to "channel = auto", without period/utilization/tolerance settings.
-3. **Signal and roaming thresholds**: `roaming.rs` only holds an 802.11k/v/r policy model, has no RSSI or difference threshold, and no call sites. H3C's forbidden/roaming RSSI + `kickmac` are not wired in, and TP-Link's admission/weak-signal items are not modeled either.
+3. **Signal and roaming thresholds**: `roaming.rs` holds the global policy (11k/v/r, band steering, RSSI/kick thresholds) and pushes it to H3C/TP-Link; the per-radio difference threshold and per-AP admission/weak-signal items are still not modeled.
 4. **Capability gating outside the mode list**: radio modes are already greyed out per device capability (`mode_mask_24/5` in the device DTO), but WMM, Airtime, DCS parameters and the per-radio client limit have no capability bits to gate on.
 
 ## 5. Follow-up proposals (not coded)
 
 - Keep the per-SSID client count as is; model the per-radio "client limit" separately and only expose it where the capability table allows (TP-Link).
 - Model signal/roaming as a per-band parameter group (admission threshold, kick-out threshold, difference); H3C maps to forbidden/roaming RSSI + kickmac, TP-Link maps to admission/weak-signal items.
-- Treat WMM, Airtime and DCS parameters as TP-Link-only extensions, attached to the existing `product_caps` limits/capability bits, and show them in the frontend according to device capability.
+- Treat WMM, Airtime and DCS parameters as TP-Link-only extensions, attached to the existing capability tables (`data/security_caps.txt`, `data/roaming_caps.txt`), and show them in the frontend according to device capability.

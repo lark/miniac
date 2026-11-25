@@ -63,6 +63,8 @@
   .pill{display:inline-block;padding:2px 9px;border-radius:999px;font-size:12px;font-weight:600;}
   .p-ok{background:rgba(22,163,74,.12);color:var(--ok);}.p-warn{background:rgba(217,119,6,.12);color:var(--warn);}
   .p-bad{background:rgba(220,38,38,.12);color:var(--bad);}.p-muted{background:rgba(100,116,139,.12);color:var(--muted);}
+  .p-info{background:rgba(56,189,248,.14);color:var(--accent-text);}
+  .sep{height:1px;background:var(--line);margin:14px 0;}
   .stat{background:var(--panel);border:1px solid var(--line);border-radius:11px;padding:16px;}
   .stat .k{font-size:12px;color:var(--muted);text-transform:uppercase;letter-spacing:.05em;}
   .stat .v{font-size:26px;font-weight:700;margin-top:6px;}
@@ -72,8 +74,9 @@
   .legend b{display:inline-block;width:9px;height:9px;border-radius:2px;margin-right:5px;}
   .chips{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:4px;}
   .chip{border:1px solid var(--line);background:transparent;color:var(--muted);border-radius:999px;padding:5px 12px;font-size:12.5px;cursor:pointer;}
-  .chip.on{background:var(--accent-fill);color:var(--accent-ink);border-color:var(--accent-fill);font-weight:650;}
+  .chip.on{background:var(--accent-fill);color:var(--accent-ink);border-color:var(--accent-fill);}
   .chip.all{border-style:dashed;}
+  .chips .chip input{display:none;}
   .feed{list-style:none;margin:0;padding:0;max-height:440px;overflow:auto;}
   .feed li{padding:7px 2px;border-bottom:1px solid var(--line);font-size:13px;display:flex;gap:10px;align-items:baseline;}
   .feed li:last-child{border-bottom:none;}
@@ -192,6 +195,7 @@
         <div class="tabs" id="w-toptabs">
           <button class="on" data-i18n="wtab.ssidrf" onclick="wTopTab('ssid',this)">SSID 与射频</button>
           <button data-i18n="wtab.vlan" onclick="wTopTab('vlan',this)">VLAN</button>
+          <button data-i18n="wtab.roam" onclick="wTopTab('roam',this)">漫游</button>
         </div>
         <div id="w-tab-ssid">
         <div class="toolbar">
@@ -245,9 +249,84 @@
             <div class="note" data-i18n="vlan.note"></div>
           </div>
         </div>
-      </section>
+        <div id="w-tab-roam" style="display:none">
+          <div class="card">
+            <h2 data-i18n="roam.policyTitle">漫游策略（全局）</h2>
+            <div class="toolbar" style="margin-bottom:6px">
+              <label class="muted" data-i18n="roam.tier">体验档位</label>
+              <select id="roam-tier">
+                <option value="T0" data-i18n="roam.tierT0">T0 基础连通</option>
+                <option value="T1" data-i18n="roam.tierT1">T1 快速响应（推荐）</option>
+                <option value="T2" data-i18n="roam.tierT2">T2 无感漫游（FT-PSK）</option>
+                <option value="T3" data-i18n="roam.tierT3">T3 企业漫游（FT-EAP）</option>
+                <option value="T4" data-i18n="roam.tierT4">T4 WPA3 严格漫游</option>
+              </select>
+              <label class="muted" style="margin-left:12px" data-i18n="roam.mode">部署模式</label>
+              <select id="roam-mode">
+                <option value="best_effort" data-i18n="roam.modeBest">最佳努力（降级并告警）</option>
+                <option value="strict" data-i18n="roam.modeStrict">严格（不合格 AP 不加入 SSID）</option>
+              </select>
+            </div>
 
-      <!-- device status -->
+            <div class="chips" style="margin-top:14px">
+              <label class="chip" id="roam-c-k"><input type="checkbox" id="roam-dot11k" onchange="recalcRoaming()"> <span data-i18n="roam.f11k">802.11k 邻居报告</span></label>
+              <label class="chip" id="roam-c-v"><input type="checkbox" id="roam-dot11v" onchange="recalcRoaming()"> <span data-i18n="roam.f11v">802.11v BSS 过渡</span></label>
+              <label class="chip" id="roam-c-r"><input type="checkbox" id="roam-dot11r" onchange="recalcRoaming()"> <span data-i18n="roam.f11r">802.11r 快速漫游</span></label>
+              <label class="chip" id="roam-c-b"><input type="checkbox" id="roam-band" onchange="recalcRoaming()"> <span data-i18n="roam.fBand">频段引导</span></label>
+              <label class="chip" id="roam-c-s"><input type="checkbox" id="roam-rssiSteer" onchange="recalcRoaming()"> <span data-i18n="roam.fRssi">RSSI 引导 / 强踢</span></label>
+              <label class="chip" id="roam-c-t"><input type="checkbox" id="roam-rateSteer" onchange="recalcRoaming()"> <span data-i18n="roam.fRate">协商速率引导 / 强踢</span></label>
+            </div>
+
+            <div class="sep"></div>
+
+            <div class="toolbar">
+              <label class="muted" data-i18n="roam.rssi">RSSI 触发阈值</label>
+              <input type="number" id="roam-rssi" style="width:88px" oninput="recalcRoaming()"> <span class="muted">dBm</span>
+              <label class="muted" style="margin-left:14px" data-i18n="roam.kick">强踢阈值</label>
+              <input type="number" id="roam-kick" style="width:88px" oninput="recalcRoaming()"> <span class="muted">dBm</span>
+              <label class="muted" style="margin-left:14px" data-i18n="roam.rate">速率触发阈值</label>
+              <input type="number" id="roam-rate" style="width:88px" min="1" max="100" oninput="recalcRoaming()"> <span class="muted">%</span>
+              <label class="muted" style="margin-left:14px" data-i18n="roam.kickRate">速率强踢阈值</label>
+              <input type="number" id="roam-kickRate" style="width:88px" min="1" max="100" oninput="recalcRoaming()"> <span class="muted">%</span>
+              <label class="muted" style="margin-left:14px" data-i18n="roam.period">测量周期</label>
+              <input type="number" id="roam-period" style="width:96px" oninput="recalcRoaming()"> <span class="muted">ms</span>
+            </div>
+
+            <div class="toolbar" style="margin:14px 0 0">
+              <button class="btn ghost" data-i18n="roam.preview" onclick="recalcRoaming()">预览计划</button>
+              <button class="btn" data-i18n="roam.apply" onclick="saveRoaming()">保存并下发</button>
+              <span class="muted" id="roam-note"></span>
+            </div>
+
+            <div class="note" data-i18n="roam.policyHint">策略保存后立即下发到在线 AP，离线 AP 在下次接入时同步；频段引导在下一次配置下发生效。11r 开关即为 FT-PSK；FT-EAP 本期未实现，不会出现在可选能力中。</div>
+          </div>
+
+          <div class="grid cols-4" style="margin-bottom:18px">
+            <div class="stat"><div class="k" data-i18n="roam.statOk">合格</div><div class="v" style="color:var(--ok)" id="roam-s-ok">0</div></div>
+            <div class="stat"><div class="k" data-i18n="roam.statWarn">降级达成</div><div class="v" style="color:var(--warn)" id="roam-s-warn">0</div></div>
+            <div class="stat"><div class="k" data-i18n="roam.statBad">不合格</div><div class="v" style="color:var(--bad)" id="roam-s-bad">0</div></div>
+            <div class="stat"><div class="k" data-i18n="roam.statInc">纳入 SSID</div><div class="v" id="roam-s-inc">0</div></div>
+          </div>
+
+          <div class="card">
+            <h2 data-i18n="roam.matrixTitle">设备能力与达标预览</h2>
+            <table>
+              <thead><tr>
+                <th data-i18n="th.apname2">AP 备注</th><th data-i18n="roam.colVendorModel">厂商 / 型号</th>
+                <th>11k</th><th>11v</th><th>11r</th><th>FT-PSK</th>
+                <th data-i18n="roam.colTrigger">触发方式</th><th data-i18n="roam.colVerdict">结论</th><th data-i18n="roam.colReason">原因</th>
+              </tr></thead>
+              <tbody id="roam-rows"></tbody>
+            </table>
+            <div class="legend">
+              <span><span class="pill p-ok" data-i18n="roam.lvNative">原生</span> <span data-i18n="roam.lvNativeHint">FIT 默认开启</span></span>
+              <span><span class="pill p-info" data-i18n="roam.lvAc">AC 下发</span> <span data-i18n="roam.lvAcHint">miniac 可实现</span></span>
+              <span><span class="pill p-muted" data-i18n="roam.lvLocal">仅本地</span> <span data-i18n="roam.lvLocalHint">FIT 不可用</span></span>
+              <span><span class="pill p-bad" data-i18n="roam.lvNone">不可用</span> <span data-i18n="roam.lvNoneHint">固件/能力限制</span></span>
+            </div>
+          </div>
+        </div>
+      </section>
       <section class="page" id="p-devices">
         <div class="card">
           <h2 data-i18n="card.devstatus">设备状态</h2>
@@ -390,7 +469,35 @@ const I18N={
   'field.maxClients':'最大客户端数','ssid.maxClientsHint':'0 表示不限；可设 {min}–{max}（受 {src} 限制）','ssid.maxClientsHintFinite':'可设 {min}–{max}；0（不限）将按上限 {max} 下发（受 {srcMin} 限制）','ssid.maxClientsUnknown':'0 表示不限；上限以 AP 实际能力为准','ssid.unlimited':'不限',
   'field.enable':'启用此网络','field.enableChk':'启用',
   'ssid.modalHint':'非「不加密」需 8~63 字符；密钥管理与加密算法为两个独立维度',
-  'wtab.ssidrf':'SSID 与射频','wtab.vlan':'VLAN','card.vlan':'VLAN 定义（仅无线）',
+  'wtab.ssidrf':'SSID 与射频','wtab.vlan':'VLAN','wtab.roam':'漫游','card.vlan':'VLAN 定义（仅无线）',
+  'roam.policyTitle':'漫游策略（全局）','roam.tier':'体验档位','roam.mode':'部署模式',
+  'roam.tierT0':'T0 基础连通','roam.tierT1':'T1 快速响应（推荐）','roam.tierT2':'T2 无感漫游（FT-PSK）',
+  'roam.tierT3':'T3 企业漫游（FT-EAP）','roam.tierT4':'T4 WPA3 严格漫游',
+  'roam.modeBest':'最佳努力（降级并告警）','roam.modeStrict':'严格（不合格 AP 不加入 SSID）',
+  'roam.f11k':'802.11k 邻居报告','roam.f11v':'802.11v BSS 过渡','roam.f11r':'802.11r 快速漫游','roam.fBand':'频段引导','roam.fRssi':'RSSI 引导 / 强踢','roam.fRate':'协商速率引导 / 强踢',
+  'roam.rssi':'RSSI 触发阈值','roam.kick':'强踢阈值','roam.rate':'速率触发阈值','roam.kickRate':'速率强踢阈值','roam.period':'测量周期',
+  'roam.preview':'预览计划','roam.apply':'保存并下发',
+  'roam.policyHint':'策略保存后立即下发到在线 AP，离线 AP 在下次接入时同步；频段引导在下一次配置下发生效。',
+  'roam.statOk':'合格','roam.statWarn':'降级达成','roam.statBad':'不合格','roam.statInc':'纳入 SSID',
+  'roam.matrixTitle':'设备能力与达标预览','roam.colVendorModel':'厂商 / 型号','roam.colTrigger':'触发方式','roam.colVerdict':'结论','roam.colReason':'原因',
+  'roam.lvNative':'原生','roam.lvNativeHint':'FIT 默认开启','roam.lvAc':'AC 下发','roam.lvAcHint':'miniac 可实现',
+  'roam.lvLocal':'仅本地','roam.lvLocalHint':'FIT 不可用',
+  'roam.lvNone':'不可用','roam.lvNoneHint':'固件/能力限制',
+  'roam.verdictOk':'合格','roam.verdictWarn':'降级','roam.verdictBad':'不合格',
+  'roam.trigNone':'无','roam.trigBtmAp':'BTM（AP 本地）','roam.trigBtmAc':'BTM（AC 辅助）','roam.trigRssi':'RSSI 强踢',
+  'roam.synced':'策略与在线 AP 一致','roam.warnCount':'{n} 条提示',
+  'roam.rTierNotMet':'{f} 未达到档位要求','roam.rDegraded':'{f} 为降级达成方式','roam.rScope':'不在该 SSID 部署范围',
+  'roam.rAcNotImpl':'{f} 由 AP 支持，但本 AC 未实现','roam.rNoChannel':'{f} 由 AP 支持，但无 AC 下发通道',
+  'roam.rMissingAkm':'缺少 {f}','roam.rMissingPmk':'FT-EAP 需要 PMK 分发通道，当前不可用',
+  'roam.rDataPlane':'{f} 需要数据面支持','roam.rFwConflict':'{f} 存在固件冲突，已保留更稳妥的选项',
+  'roam.rSecOverride':'安全策略优先','roam.rNotAdv':'能力位未实际通告',
+  'toast.roamSaved':'漫游策略已保存：在线下发 {pushed}，离线待同步 {offline}，不支持 {unsupported}','toast.roamErr':'保存失败：{msg}',
+  'rf.rrm.capability_ie':'11k 能力位','rf.rrm.neighbor_report':'11k 邻居报告','rf.btm.ap_local':'11v BTM（AP 本地）','rf.btm.ac_assisted':'11v BTM（AC 辅助）',
+  'rf.ft.psk':'11r / FT-PSK','rf.ft.eap':'11r / FT-EAP','rf.ft.sae':'11r / FT-SAE','rf.ft.mdid':'FT 移动域',
+  'rf.akm.psk':'PSK','rf.akm.sae':'SAE','rf.akm.eap':'802.1X','rf.akm.ft_psk':'FT-PSK','rf.akm.ft_eap':'FT-EAP','rf.akm.ft_sae':'FT-SAE',
+  'rf.akm.ft_psk_sha256':'FT-PSK-SHA256','rf.akm.ft_eap_sha256':'FT-EAP-SHA256',
+  'rf.pmf.capable':'PMF 可选','rf.pmf.required':'PMF 强制','rf.steer.rssi_kick':'RSSI 强踢','rf.steer.band_steer':'频段引导',
+  'rf.pmk.ac_relay':'PMK AC 中继','rf.pmk.over_ds':'PMK over-the-DS','rf.pmk.local':'PMK 本地','rf.cipher.ccmp':'CCMP',
   'th.vlanId':'VLAN ID','th.vlanName':'名称','th.vlanUsed':'用于 SSID','btn.addVlan':'添加 VLAN','btn.deleteVlan':'删除',
   'vlan.note':'VLAN 仅用于无线：AP 会给该 SSID 下终端报文打 802.1Q 标签，上行口需为 trunk。名称仅用于本页识别，不下发 AP；仍被 SSID 使用的 VLAN 不能删除。',
   'vlan.unused':'未使用','vlan.undefined':'未定义','vlan.modalSub':'仅无线使用 · 名称不下发 AP',
@@ -473,7 +580,35 @@ const I18N={
   'field.maxClients':'Max Clients','ssid.maxClientsHint':'0 means no limit; allowed {min}–{max} (limited by {src})','ssid.maxClientsHintFinite':'Allowed {min}–{max}; 0 (no limit) is pushed as the ceiling {max} (limited by {srcMin})','ssid.maxClientsUnknown':'0 means no limit; the ceiling follows AP capability','ssid.unlimited':'Unlimited',
   'field.enable':'Enable Network','field.enableChk':'Enable',
   'ssid.modalHint':'Anything but “Open” needs 8–63 characters; key management and cipher are two independent dimensions',
-  'wtab.ssidrf':'SSIDs & Radios','wtab.vlan':'VLAN','card.vlan':'VLAN Definitions (WLAN only)',
+  'wtab.ssidrf':'SSIDs & Radios','wtab.vlan':'VLAN','wtab.roam':'Roaming','card.vlan':'VLAN Definitions (WLAN only)',
+  'roam.policyTitle':'Roaming Policy (Global)','roam.tier':'Experience tier','roam.mode':'Deployment mode',
+  'roam.tierT0':'T0 Basic connectivity','roam.tierT1':'T1 Responsive (recommended)','roam.tierT2':'T2 Seamless (FT-PSK)',
+  'roam.tierT3':'T3 Enterprise (FT-EAP)','roam.tierT4':'T4 WPA3 strict',
+  'roam.modeBest':'Best effort (degrade + warn)','roam.modeStrict':'Strict (ineligible APs excluded)',
+  'roam.f11k':'802.11k neighbor report','roam.f11v':'802.11v BSS transition','roam.f11r':'802.11r fast roaming','roam.fBand':'Band steering','roam.fRssi':'RSSI steering / kick','roam.fRate':'Rate steering / kick',
+  'roam.rssi':'RSSI trigger','roam.kick':'Kick threshold','roam.rate':'Rate trigger','roam.kickRate':'Rate kick threshold','roam.period':'Measurement period',
+  'roam.preview':'Preview plan','roam.apply':'Save & push',
+  'roam.policyHint':'Saved policy is pushed to online APs immediately; offline APs sync on their next join; band steering applies on the next configuration push.',
+  'roam.statOk':'Eligible','roam.statWarn':'Degraded','roam.statBad':'Ineligible','roam.statInc':'In SSID',
+  'roam.matrixTitle':'Device capability & eligibility preview','roam.colVendorModel':'Vendor / Model','roam.colTrigger':'Trigger','roam.colVerdict':'Verdict','roam.colReason':'Reason',
+  'roam.lvNative':'Native','roam.lvNativeHint':'on by default in FIT','roam.lvAc':'AC push','roam.lvAcHint':'miniac can enable it',
+  'roam.lvLocal':'Local only','roam.lvLocalHint':'unusable in FIT',
+  'roam.lvNone':'Unavailable','roam.lvNoneHint':'firmware/capability limit',
+  'roam.verdictOk':'Eligible','roam.verdictWarn':'Degraded','roam.verdictBad':'Ineligible',
+  'roam.trigNone':'None','roam.trigBtmAp':'BTM (AP-local)','roam.trigBtmAc':'BTM (AC-assisted)','roam.trigRssi':'RSSI kick',
+  'roam.synced':'Policy matches online APs','roam.warnCount':'{n} warning(s)',
+  'roam.rTierNotMet':'{f} does not meet the tier','roam.rDegraded':'{f} is the degraded way this is met','roam.rScope':'Outside this SSID deployment scope',
+  'roam.rAcNotImpl':'{f} is AP-supported but not implemented by this AC','roam.rNoChannel':'{f} is AP-supported but has no AC push channel',
+  'roam.rMissingAkm':'missing {f}','roam.rMissingPmk':'FT-EAP needs a PMK distribution path, currently unavailable',
+  'roam.rDataPlane':'{f} requires the data plane','roam.rFwConflict':'{f} has a firmware conflict; the safer option was kept',
+  'roam.rSecOverride':'Security policy took precedence','roam.rNotAdv':'capability bit is not advertised',
+  'toast.roamSaved':'Roaming policy saved: pushed {pushed}, offline {offline}, unsupported {unsupported}','toast.roamErr':'Save failed: {msg}',
+  'rf.rrm.capability_ie':'11k capability','rf.rrm.neighbor_report':'11k neighbor report','rf.btm.ap_local':'11v BTM (AP-local)','rf.btm.ac_assisted':'11v BTM (AC-assisted)',
+  'rf.ft.psk':'11r / FT-PSK','rf.ft.eap':'11r / FT-EAP','rf.ft.sae':'11r / FT-SAE','rf.ft.mdid':'FT mobility domain',
+  'rf.akm.psk':'PSK','rf.akm.sae':'SAE','rf.akm.eap':'802.1X','rf.akm.ft_psk':'FT-PSK','rf.akm.ft_eap':'FT-EAP','rf.akm.ft_sae':'FT-SAE',
+  'rf.akm.ft_psk_sha256':'FT-PSK-SHA256','rf.akm.ft_eap_sha256':'FT-EAP-SHA256',
+  'rf.pmf.capable':'PMF capable','rf.pmf.required':'PMF required','rf.steer.rssi_kick':'RSSI kick','rf.steer.band_steer':'band steering',
+  'rf.pmk.ac_relay':'PMK AC relay','rf.pmk.over_ds':'PMK over-the-DS','rf.pmk.local':'PMK local','rf.cipher.ccmp':'CCMP',
   'th.vlanId':'VLAN ID','th.vlanName':'Name','th.vlanUsed':'Used by SSID','btn.addVlan':'Add VLAN','btn.deleteVlan':'Delete',
   'vlan.note':'VLANs apply to WLAN traffic only: the AP tags clients of that SSID with 802.1Q, so its uplink must be a trunk. Names are local labels and are never pushed to APs; a VLAN still used by an SSID cannot be deleted.',
   'vlan.unused':'Unused','vlan.undefined':'Undefined','vlan.modalSub':'WLAN only · name is not pushed to APs',
@@ -740,7 +875,9 @@ function wTopTab(tab,btn){
   document.querySelectorAll('#w-toptabs button').forEach(x=>x.classList.toggle('on',x===btn));
   $('w-tab-ssid').style.display=tab==='ssid'?'':'none';
   $('w-tab-vlan').style.display=tab==='vlan'?'':'none';
+  $('w-tab-roam').style.display=tab==='roam'?'':'none';
   if(tab==='vlan')renderVlan();
+  if(tab==='roam')loadRoaming();
 }
 function wSetBand(b,btn){
   wBandSel=b;
@@ -797,6 +934,115 @@ async function renderWireless(){
   if(tb[0])tb[0].classList.toggle('on',wBandSel===1);
   if(tb[1])tb[1].classList.toggle('on',wBandSel===2);
   renderVlan();
+}
+/* ---------- roaming: global policy + per-AP capability preview ---------- */
+const ROAM_LV={native:['roam.lvNative','p-ok'],ac_assisted:['roam.lvAc','p-info'],
+  config_only:['roam.lvLocal','p-muted'],requires_data_plane:['roam.lvNone','p-bad'],unsupported:['roam.lvNone','p-bad']};
+const ROAM_RANK={native:4,ac_assisted:3,config_only:2,requires_data_plane:1,unsupported:0};
+function roamFeatLabel(f){ if(!f)return ''; const k='rf.'+f, s=t(k); return s===k?f:s; }
+function roamChipSync(){
+  [['roam-c-k','roam-dot11k'],['roam-c-v','roam-dot11v'],['roam-c-r','roam-dot11r'],
+   ['roam-c-b','roam-band'],['roam-c-s','roam-rssiSteer'],['roam-c-t','roam-rateSteer']]
+    .forEach(([c,i])=>{ const el=$(c); if(el&&$(i))el.classList.toggle('on',$(i).checked); });
+}
+function roamForm(){
+  return {
+    dot11k:$('roam-dot11k').checked, dot11v:$('roam-dot11v').checked,
+    dot11r:$('roam-dot11r').checked, band_steer:$('roam-band').checked,
+    rssi_steer:$('roam-rssiSteer').checked,
+    rssi:+$('roam-rssi').value, kick_rssi:+$('roam-kick').value,
+    rate_steer:$('roam-rateSteer').checked,
+    rate:+$('roam-rate').value, kick_rate:+$('roam-kickRate').value,
+    period:+$('roam-period').value, tier:$('roam-tier').value, mode:$('roam-mode').value,
+  };
+}
+function roamLvlPill(l){
+  if(!l) return `<span class="muted">—</span>`;
+  const [k,c]=ROAM_LV[l]||[null,'p-muted'];
+  return `<span class="pill ${c}">${k?t(k):esc(l)}</span>`;
+}
+/* Highest level among a feature group; missing rows count as "no data". */
+function roamBest(m,feats){
+  let best=null;
+  for(const f of feats){
+    const e=(m.effective||[]).find(x=>x.feature===f);
+    if(!e)continue;
+    if(best==null||(ROAM_RANK[e.level]??-1)>(ROAM_RANK[best]??-1))best=e.level;
+  }
+  return best;
+}
+function roamTrigger(x){
+  if(!x)return t('roam.trigNone');
+  return {'btm.ap_local':t('roam.trigBtmAp'),'btm.ac_assisted':t('roam.trigBtmAc'),
+    'steer.rssi_kick':t('roam.trigRssi')}[x]||x;
+}
+function roamReason(r){
+  const f=roamFeatLabel(r.feature);
+  switch(r.code){
+    case 'tier_not_met': return t('roam.rTierNotMet',{f});
+    case 'degraded_by': return t('roam.rDegraded',{f});
+    case 'scope_excluded': return t('roam.rScope');
+    case 'ac_not_implemented': return t('roam.rAcNotImpl',{f});
+    case 'no_ac_channel': return t('roam.rNoChannel',{f});
+    case 'missing_akm': return t('roam.rMissingAkm',{f});
+    case 'missing_pmk_path': return t('roam.rMissingPmk');
+    case 'requires_data_plane': return t('roam.rDataPlane',{f});
+    case 'firmware_conflict': return t('roam.rFwConflict',{f});
+    case 'security_override': return t('roam.rSecOverride');
+    case 'not_advertised': return t('roam.rNotAdv');
+    default: return r.message;
+  }
+}
+async function loadRoaming(){
+  try{
+    const p=await api('/api/roaming/policy');
+    $('roam-dot11k').checked=!!p.dot11k; $('roam-dot11v').checked=!!p.dot11v;
+    $('roam-dot11r').checked=!!p.dot11r; $('roam-band').checked=!!p.band_steer;
+    $('roam-rssiSteer').checked=!!p.rssi_steer;
+    $('roam-rateSteer').checked=!!p.rate_steer;
+    $('roam-rssi').value=p.rssi; $('roam-kick').value=p.kick_rssi;
+    $('roam-rate').value=p.rate; $('roam-kickRate').value=p.kick_rate; $('roam-period').value=p.period;
+    $('roam-tier').value=p.tier; $('roam-mode').value=p.mode;
+    roamChipSync();
+    await recalcRoaming();
+  }catch(e){ toast(t('toast.fail',{msg:e.message})); }
+}
+async function recalcRoaming(){
+  roamChipSync();
+  const f=roamForm();
+  const q=new URLSearchParams({tier:f.tier.toLowerCase(),mode:f.mode,security:'psk',pmf:'capable',ft:'auto'});
+  let plan;
+  try{ plan=await api('/api/roaming/plan?'+q); }
+  catch(e){ toast(t('toast.fail',{msg:e.message})); return; }
+  let ok=0,warn=0,bad=0;
+  $('roam-rows').innerHTML=(plan.members||[]).map(m=>{
+    const deg=(m.degraded_by||[]).length>0;
+    if(!m.eligible)bad++; else if(deg)warn++; else ok++;
+    const vk=!m.eligible?['roam.verdictBad','p-bad']:(deg?['roam.verdictWarn','p-warn']:['roam.verdictOk','p-ok']);
+    const why=(m.reasons||[]).map(roamReason);
+    return `<tr>
+      <td>${esc(APNAME(m.mac))}</td>
+      <td>${esc(m.vendor||'—')} / ${esc(m.model||'—')}</td>
+      <td>${roamLvlPill(roamBest(m,['rrm.capability_ie','rrm.neighbor_report']))}</td>
+      <td>${roamLvlPill(roamBest(m,['btm.ap_local','btm.ac_assisted']))}</td>
+      <td>${roamLvlPill(roamBest(m,['ft.psk','ft.sae']))}</td>
+      <td>${roamLvlPill(roamBest(m,['akm.ft_psk']))}</td>
+      <td>${esc(roamTrigger(m.trigger))}</td>
+      <td><span class="pill ${vk[1]}">${t(vk[0])}</span></td>
+      <td class="muted">${why.length?esc(why.join('；')):'—'}</td></tr>`;
+  }).join('') || `<tr><td colspan="9" class="muted">${t('empty.approvedAps')}</td></tr>`;
+  $('roam-s-ok').textContent=ok; $('roam-s-warn').textContent=warn; $('roam-s-bad').textContent=bad;
+  $('roam-s-inc').textContent=(plan.ssid&&plan.ssid.included?plan.ssid.included.length:0);
+  const warns=(plan.warnings||[]).length;
+  $('roam-note').textContent=warns?t('roam.warnCount',{n:warns}):t('roam.synced');
+}
+async function saveRoaming(){
+  const p=roamForm();
+  try{
+    const r=await apiJson('/api/roaming/policy','PUT',p);
+    toast(t('toast.roamSaved',{pushed:r.pushed,offline:r.offline,unsupported:r.unsupported||0}));
+    await recalcRoaming();
+  }catch(e){ toast(t('toast.roamErr',{msg:e.message})); }
 }
 /* ---------- WLAN-only VLAN definitions ---------- */
 const vlans=()=>(DB.wcfg?.vlans||[]);

@@ -736,12 +736,18 @@ impl ConfigStatus {
     }
 }
 
-/// Command delivered from the management plane to a live WTP session to push a
-/// Configuration Update Request (mtype 7).
+/// Command delivered from the management plane to a live WTP session.
+///
+/// `Push` carries the vendor-neutral mtype 7 element list. `Roaming` carries the
+/// global policy so each session can encode it with its own wire path (H3C
+/// mtype 29/33, TP-Link smart-roam, or no-op for vendors without an AC path).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConfigUpdateCmd {
     Push {
         elems: Vec<crate::vendor::h3c::ConfigUpdateElem>,
+    },
+    Roaming {
+        policy: crate::roaming::RoamingPolicy,
     },
 }
 

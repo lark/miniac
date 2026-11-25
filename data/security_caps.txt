@@ -10,7 +10,7 @@
 #     vendor  : profile token, one of 'h3c' | 'tplink' | 'ruijie' | 'rfc'
 #     model   : device model; empty = any model of the vendor
 #     version : firmware/hardware version; empty = any version
-#     akm     : comma list of open, psk, psk-sae, sae
+#     akm     : comma list of open, psk, psk-sae, sae, dot1x, ft-dot1x
 #     cipher  : comma list of tkip, ccmp, tkip+ccmp
 #     pmf     : comma list of disabled, capable, required
 #     limits  : comma list of key=value limits; the only key today is
@@ -23,9 +23,14 @@
 # Blank lines and lines starting with '#' are ignored. An empty capability list
 # means "uncharacterized" (no constraint), not "unsupported".
 #
-# Enterprise (802.1X) AKM is not represented in the akm field. The AP-side fact
-# is `akm.eap` in data/roaming_caps.txt, and `AcCap` records that this AC has no
-# enterprise encoder yet.
+# A `dot1x` akm entry means the encoder can express a WPA2/WPA3-Enterprise
+# WLAN for that product. At runtime the 802.1X gate reads the AP-side fact
+# `akm.eap` from data/roaming_caps.txt instead, so a product needs both rows
+# before an SSID with an enterprise AKM can be saved.
+#
+# `sae` is only listed where the encoder has a SAE-only security mode. A
+# WPA2/WPA3 transition mode is `psk-sae`: it still admits WPA2 clients, so it
+# is not a substitute for `sae`.
 #
 # H3C AX60/M60: the rootfs web UI only offers ssid_enc 0 (open), 1 (WEP),
 # 4 (WPA-PSK/WPA2-PSK, cipher-selected) and 6 (WPA2-PSK/WPA3-SAE mixed); the
@@ -49,5 +54,8 @@ ruijie | | | | | | | RGOS 11.1(1)B1P25 apagd 0x41e704 (Add WLAN key) + wbs_mng 0
 # that device; unlisted models keep the vendor row.
 h3c | ax60 | | open,psk,psk-sae | tkip,ccmp,tkip+ccmp | disabled,capable | max_clients=0-32 | AX60 rootfs web: ssid_enc 0/1(WEP)/4(WPA or WPA2-PSK)/6(WPA2-WPA3 mixed); wpa_key_type 1/2/3; WTPEditSsidInit | mixed modes only: pure WPA2 and pure WPA3 are not expressible; PMF follows the mixed mode (the 11r script turns it off); FIT mode has no 802.1X, so no enterprise AKM; each SSID is capped at 32 clients
 tplink | ap1300gi | | open,psk | ccmp | disabled | max_clients=1-100 | TL-AC100 mitm6 private 9 auth=2 (WPA2), cipher=2 (AES) with the AP1300GI WLAN model; open omits private 9 | Wi-Fi 5 model: no WPA3-SAE and no PMF (see roaming_caps); TKIP uncharacterized; the per-SSID client limit comes from the AC100 WLAN model
+tplink | 7ap3602hi | | open,psk,psk-sae,dot1x | ccmp | disabled,capable | max_clients=1-63 | dms WLAN update (0x33DD01) with SEC_OPTION option 1 (PSK), 4 (WPA2/WPA3 mixed) and 2 (enterprise, RADIUS endpoint); Add WLAN parses a 19-byte prefix | Wi-Fi 6 model: WPA2-PSK, WPA2/WPA3-SAE mixed mode and 802.1X usable; no SAE-only mode and no PMF field exist in the security payload, so neither is claimed; 63 clients per radio; TKIP uncharacterized
+tplink | 7ap5100hi | | open,psk,psk-sae,dot1x | ccmp | disabled,capable | max_clients=1-256 | dms WLAN update (0x33DD01): CWParseAddWlanValue 0xee864 consumes a 19-byte prefix; SEC_OPTION mode 1/4/2 identical to the 3602 payloads | 5100HI: WPA2-PSK, WPA2/WPA3-SAE mixed mode and 802.1X usable; no SAE-only mode and no PMF field; 256 clients per radio; TKIP uncharacterized
+tplink | 7ap5102hi | | open,psk,psk-sae,dot1x | ccmp | disabled,capable | max_clients=1-256 | same dms AC surface as the 5100HI (bin/dms byte-identical for the WLAN parse/apply paths); SEC_OPTION mode 1/4/2 | 5102HI: WPA2-PSK, WPA2/WPA3-SAE mixed mode and 802.1X usable; no SAE-only mode and no PMF field; 256 clients per radio; TKIP uncharacterized
 ruijie | rg-ap120-a | | open,psk | ccmp | disabled,capable,required | | RSN IE via element 1029 (0x4b417c) forwarded to the driver; akm.psk/cipher.ccmp/pmf native per roaming_caps | no WPA3-SAE; open uses the same 1024 key field without an RSN IE; TKIP and a per-SSID client limit are unverified
 ruijie | rg-ap1920 | | open,psk,sae | ccmp | disabled,capable,required | | RSN IE via element 1029 forwarded to the driver; WPA3-SAE and 802.11w native per roaming_caps | FT-SAE is local-CLI only; open uses the same 1024 key field without an RSN IE; TKIP and a per-SSID client limit are unverified

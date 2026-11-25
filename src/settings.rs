@@ -24,7 +24,8 @@
 //!   [stage1] enabled, net, pool_start, pool_end, gateway
 //!   [web]    http_addr, http_port, https_addr, https_port, https_cert,
 //!            https_key, auth_user, auth_password, session_ttl_minutes
-//!   [h3c]    ofdma, mumimo, band_navigation
+//!   [h3c]    ofdma, mumimo, band_navigation, roaming, roaming_rssi,
+//!            roaming_period, dot11r, forbidden_join, forbidden_rssi
 
 use std::{
     collections::HashMap,
@@ -189,6 +190,17 @@ pub struct H3cSettings {
     pub ofdma: u32,
     pub mumimo: u32,
     pub band_navigation: u32,
+    /// 802.11 RSSI roaming switch (`fe0c` word 0).
+    pub roaming: u32,
+    /// Roaming RSSI threshold in dBm (`fe0c` word 1).
+    pub roaming_rssi: i32,
+    /// Roaming check period (`fe1a`).
+    pub roaming_period: u32,
+    /// 802.11r switch (`fe1b`).
+    pub dot11r: u32,
+    /// Forbidden-join switch and threshold (`fe0c` words 2/3).
+    pub forbidden_join: u32,
+    pub forbidden_rssi: i32,
 }
 
 /// Stage-1 (private port 10087) DHCP-like lease settings.
@@ -550,6 +562,12 @@ fn merge(cli: Cli, ini: Option<Ini>) -> Result<Settings> {
         ofdma: parse_opt_u32(get("h3c", "ofdma"))?.unwrap_or(0),
         mumimo: parse_opt_u32(get("h3c", "mumimo"))?.unwrap_or(0),
         band_navigation: parse_opt_u32(get("h3c", "band_navigation"))?.unwrap_or(0),
+        roaming: parse_opt_u32(get("h3c", "roaming"))?.unwrap_or(0),
+        roaming_rssi: parse_opt_i32(get("h3c", "roaming_rssi"))?.unwrap_or(-75),
+        roaming_period: parse_opt_u32(get("h3c", "roaming_period"))?.unwrap_or(1200),
+        dot11r: parse_opt_u32(get("h3c", "dot11r"))?.unwrap_or(0),
+        forbidden_join: parse_opt_u32(get("h3c", "forbidden_join"))?.unwrap_or(0),
+        forbidden_rssi: parse_opt_i32(get("h3c", "forbidden_rssi"))?.unwrap_or(-80),
     };
 
     Ok(Settings {
@@ -659,6 +677,17 @@ fn parse_bool(s: &str) -> Result<bool> {
 }
 
 fn parse_opt_u32(v: Option<&str>) -> Result<Option<u32>> {
+    match v {
+        Some(v) => Ok(Some(
+            v.trim()
+                .parse()
+                .with_context(|| format!("invalid number {v:?}"))?,
+        )),
+        None => Ok(None),
+    }
+}
+
+fn parse_opt_i32(v: Option<&str>) -> Result<Option<i32>> {
     match v {
         Some(v) => Ok(Some(
             v.trim()

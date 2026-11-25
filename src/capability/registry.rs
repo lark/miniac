@@ -181,17 +181,18 @@ fn norm(s: &str) -> String {
         .collect()
 }
 
-/// Empty model is a wildcard. Otherwise the normalized actual model may carry a
-/// vendor prefix (`rg-ap1920` vs row `AP1920`). The reverse containment is
-/// deliberately absent: it would match a shorter actual model against a longer
+/// Empty model is a wildcard. Otherwise the normalized actual model must contain
+/// the normalized row token: a WTP reports its full marketing name
+/// (`TL-7AP5100HI-PoE`) while the registry keys the model code (`7ap5100hi`),
+/// and Ruijie reports `RG-AP1920` for the row `ap1920`. The reverse containment
+/// is deliberately absent: it would match a shorter actual model against a longer
 /// row (`AP19` matching `AP1920`).
-fn model_matches(row: &str, actual: &str) -> bool {
+pub(crate) fn model_matches(row: &str, actual: &str) -> bool {
     if row.is_empty() {
         return true;
     }
     let r = norm(row);
-    let a = norm(actual);
-    !r.is_empty() && (a == r || a.ends_with(&r))
+    !r.is_empty() && norm(actual).contains(&r)
 }
 
 fn version_matches(row: &str, actual: &str) -> bool {
@@ -266,9 +267,29 @@ acme | ap-1 | | btm.ap_local | requires_data_plane | fixture |
         );
 
         let ap7 = r.caps_for("tplink", "7AP3602HI", "");
-        assert_eq!(ap7.level(Feature::FtSae), Some(SupportLevel::AcAssisted));
+        assert_eq!(ap7.level(Feature::FtSae), Some(SupportLevel::Unsupported));
+        assert_eq!(ap7.level(Feature::AkmSae), Some(SupportLevel::Unsupported));
+        assert_eq!(
+            ap7.level(Feature::PmfRequired),
+            Some(SupportLevel::ConfigOnly)
+        );
         assert_eq!(
             ap7.level(Feature::AkmFtEap),
+            Some(SupportLevel::Unsupported)
+        );
+        // The 5100/5102 register the same dms capabilities; the full marketing
+        // name reported by the WTP still matches the model code.
+        let ap51 = r.caps_for("tp-link", "TL-7AP5100HI-PoE", "");
+        assert_eq!(ap51.level(Feature::AkmEap), Some(SupportLevel::Native));
+        assert_eq!(ap51.level(Feature::AkmSae), Some(SupportLevel::Unsupported));
+        assert_eq!(
+            ap51.level(Feature::PmfRequired),
+            Some(SupportLevel::ConfigOnly)
+        );
+        let ap52 = r.caps_for("tp-link", "TL-7AP5102HI-PoE", "");
+        assert_eq!(ap52.level(Feature::FtPsk), Some(SupportLevel::AcAssisted));
+        assert_eq!(
+            ap52.level(Feature::SteerBandSteer),
             Some(SupportLevel::Unsupported)
         );
     }

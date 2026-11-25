@@ -68,9 +68,10 @@ pub mod priv_id {
     pub const AP_LED_STATUS: u16 = 56;
     /// AP LED operation.
     pub const AP_LED_OP: u16 = 57;
-    /// Private 58; AC100 sends `0128080a` in the Configuration Status Response
-    /// alongside the AP base parameters and offline behaviour records.
-    pub const AP_PRIV58: u16 = 58;
+    /// Private 58: band steering (the AP UI's "spectrum navigation"). The WTP
+    /// save path logs it as "enable, threshold, diffThreshold, maxFail" and
+    /// applies it through `capwapWlanBandSteeringSet`.
+    pub const AP_BAND_STEER: u16 = 58;
     /// AP offline behaviour; value is two u32, AC100 sends `(x, 300)`.
     pub const AP_OFFLINE: u16 = 60;
     /// AP user (AC100 sends 128 bytes).
@@ -120,13 +121,32 @@ const AP_USER_RSV: u16 = 0x003b;
 /// sees exactly the form its own AC sends.
 const AP_BASE_PARA_RSV: u16 = 0x0000;
 const AP_OFFLINE_RSV: u16 = 0x003b;
-const AP_PRIV58_RSV: u16 = 0x003a;
+const AP_BAND_STEER_RSV: u16 = 0x003a;
 const AP_BASE_PARA_VALUE: [u8; 8] = [0x00, 0x00, 0x01, 0x2c, 0x00, 0x00, 0x00, 0x05];
 const AP_OFFLINE_VALUE: [u8; 24] = [
     0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x78, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
 ];
-const AP_PRIV58_VALUE: [u8; 4] = [0x01, 0x28, 0x08, 0x0a];
+
+/// Band-steering counts AC100 sends with the record (captured `01 28 08 0a`).
+/// TP-Link steering is client-count based, not RSSI based: the 5G client
+/// threshold (`bsThreshold`, 2..40), the client-count difference
+/// (`bsDiffThreshold`, 1..8) and the maximum failed attempts (`bsMaxFail`,
+/// 0..100). The WTP clamps the fields to those ranges
+/// (`capwapWlanBandSteeringSet` 0x46a51c).
+const BAND_STEER_5G_CLIENTS: u8 = 40;
+const BAND_STEER_CLIENT_DIFF: u8 = 8;
+const BAND_STEER_MAX_FAIL: u8 = 10;
+
+/// Private 58 payload: `[enable][5G client threshold][client diff][max fails]`.
+pub fn band_steer_value(enabled: bool) -> [u8; 4] {
+    [
+        u8::from(enabled),
+        BAND_STEER_5G_CLIENTS,
+        BAND_STEER_CLIENT_DIFF,
+        BAND_STEER_MAX_FAIL,
+    ]
+}
 
 /// `[4B vendor id 0x12345678][name]` — AC100 does not NUL-terminate the name.
 pub fn image_identifier(name: &[u8]) -> BaseElem {
@@ -284,6 +304,8 @@ pub struct ConfigStatusResp<'a> {
     pub ac_ip: Ipv4Addr,
     /// Private 61 (AP user) payload; omitted from the message when empty.
     pub ap_user: &'a [u8],
+    /// Global roaming policy's band-steering switch (private 58).
+    pub band_steer: bool,
 }
 
 /// Configuration Status Response (6).
@@ -363,8 +385,11 @@ pub fn config_status_response(inp: &ConfigStatusResp<'_>) -> CtrlMsg {
         ));
     }
     msg = msg.add_element(vendor_specific_rsv(
-        AP_PRIV58_RSV,
-        vec![(priv_id::AP_PRIV58, AP_PRIV58_VALUE.to_vec())],
+        AP_BAND_STEER_RSV,
+        vec![(
+            priv_id::AP_BAND_STEER,
+            band_steer_value(inp.band_steer).to_vec(),
+        )],
     ));
     msg
 }
@@ -397,8 +422,10 @@ const AC_DESCRIPTOR_JOIN: [u8; 156] = [
 /// radio-config record carries. Without it the validator demands 16 bytes, the
 /// record fails to parse, and the WTP drops the whole Configuration Update
 /// Request, leaving the radio on its own defaults instead of the pushed channel.
+/// Bit 25 of the 32-bit capability word (`0x0200_0000`) is the smart-roam
+/// capability bit the WTP checks before accepting the smart-roam record.
 const AC_CAPABILITIES: [u8; 16] = [
-    0x00, 0x20, 0x1f, 0x4b, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x02, 0x20, 0x1f, 0x4b, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
 ];
 
 /// Join Response (4) for TP-Link: AC100's element set verbatim — Result Code
@@ -1020,6 +1047,144 @@ pub fn radio_config_request(
         ))
 }
 
+/// One band's smart-roam settings within [`SmartRoam`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BandRoam {
+    /// Smart-roam type (0 disables it).
+    pub sr_type: u8,
+    /// Steering RSSI threshold (dBm).
+    pub rssi: i8,
+    /// Whether RSSI-based kicking is enabled.
+    pub rssi_kick_en: bool,
+    /// RSSI kick threshold (dBm).
+    pub rssi_kick_th: i8,
+    /// Smart-roam rate threshold.
+    pub sr_rate: u8,
+    /// Whether rate-based kicking is enabled.
+    pub rate_kick_en: bool,
+    /// Rate kick threshold.
+    pub rate_kick_th: u8,
+}
+
+impl BandRoam {
+    /// The band's seven payload octets, in payload order.
+    fn encode(self) -> [u8; 7] {
+        [
+            self.sr_type,
+            self.rssi as u8,
+            u8::from(self.rssi_kick_en),
+            self.rssi_kick_th as u8,
+            self.sr_rate,
+            u8::from(self.rate_kick_en),
+            self.rate_kick_th,
+        ]
+    }
+}
+
+impl Default for BandRoam {
+    fn default() -> Self {
+        Self {
+            sr_type: 0,
+            rssi: -75,
+            rssi_kick_en: true,
+            rssi_kick_th: -80,
+            sr_rate: 0,
+            rate_kick_en: false,
+            rate_kick_th: 0,
+        }
+    }
+}
+
+/// TP-Link smart-roam configuration. Both the AP1300GI (top-level element 87)
+/// and the 7AP3602HI (Vendor Specific Payload type 0x0057) carry the same
+/// 36-byte payload, whose first 20 octets are the effective ones.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SmartRoam {
+    /// 802.11k enabled.
+    pub dot11k_en: bool,
+    /// 802.11v enabled.
+    pub dot11v_en: bool,
+    /// 802.11r enabled.
+    pub dot11r_en: bool,
+    /// 2.4 GHz band settings.
+    pub band_2g: BandRoam,
+    /// 5 GHz band settings.
+    pub band_5g: BandRoam,
+    /// Steering check interval.
+    pub check_interval: u8,
+    /// Roam RSSI difference.
+    pub roam_diff: u8,
+    /// Blacklist time.
+    pub black_time: u8,
+}
+
+impl Default for SmartRoam {
+    fn default() -> Self {
+        Self {
+            dot11k_en: true,
+            dot11v_en: true,
+            dot11r_en: true,
+            band_2g: BandRoam::default(),
+            band_5g: BandRoam::default(),
+            check_interval: 5,
+            roam_diff: 5,
+            black_time: 3,
+        }
+    }
+}
+
+impl SmartRoam {
+    /// Map the global policy to the smart-roam record. Band steering is not part
+    /// of this payload: it rides private 58 in the configuration status
+    /// response (see [`band_steer_value`]). The RSSI/kick thresholds, the
+    /// rate thresholds (percent) and the 11k/v/r switches are mapped here.
+    pub fn from_policy(p: &crate::roaming::RoamingPolicy) -> Self {
+        let mut s = Self::default();
+        s.dot11k_en = p.dot11k;
+        s.dot11v_en = p.dot11v;
+        s.dot11r_en = p.dot11r;
+        for band in [&mut s.band_2g, &mut s.band_5g] {
+            band.rssi = p.rssi as i8;
+            band.rssi_kick_en = p.rssi_steer;
+            band.rssi_kick_th = p.kick_rssi as i8;
+            band.sr_rate = p.rate;
+            band.rate_kick_en = p.rate_steer;
+            band.rate_kick_th = p.kick_rate;
+        }
+        s
+    }
+}
+
+/// Encode the shared 36-byte smart-roam payload. Only bytes 0..19 are
+/// documented as effective; the rest stay zero.
+pub fn smart_roam_payload(cfg: &SmartRoam) -> [u8; 36] {
+    let mut p = [0u8; 36];
+    p[0] = u8::from(cfg.dot11k_en);
+    p[1] = u8::from(cfg.dot11v_en);
+    p[2] = u8::from(cfg.dot11r_en);
+    p[3..10].copy_from_slice(&cfg.band_2g.encode());
+    p[10..17].copy_from_slice(&cfg.band_5g.encode());
+    p[17] = cfg.check_interval;
+    p[18] = cfg.roam_diff;
+    p[19] = cfg.black_time;
+    p
+}
+
+/// Configuration Update Request (7) carrying the smart-roam record as top-level
+/// element 87, the form the AP1300GI accepts.
+pub fn smart_roam_element_87_request(seq: u32, cfg: &SmartRoam) -> CtrlMsg {
+    CtrlMsg::new(MsgType::CONFIG_UPDATE_REQ, seq).add_elem(87, &smart_roam_payload(cfg))
+}
+
+/// Configuration Update Request (7) carrying the smart-roam record inside the
+/// Vendor Specific Payload as type 0x0057, the form the 7AP3602HI accepts. The
+/// value is `[vendor id u32][reserved u16][type u16][len u16][36B payload]`.
+pub fn smart_roam_vendor_payload_request(seq: u32, cfg: &SmartRoam) -> CtrlMsg {
+    let value = vsp::join_value(VENDOR_ID, 0, &[(0x0057, smart_roam_payload(cfg).to_vec())]);
+    CtrlMsg::new(MsgType::CONFIG_UPDATE_REQ, seq)
+        .add_elem(MsgElemType::VENDOR_SPECIFIC_PAYLOAD, &value)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1200,6 +1365,7 @@ mod tests {
             timers: (20, 20),
             ac_ip: Ipv4Addr::new(192, 168, 5, 253),
             ap_user: &[0x22; 4],
+            band_steer: true,
         };
         let msg = config_status_response(&inp);
         assert_eq!(msg.hdr.msg_type, MsgType::CONFIG_STATUS_RESP);
@@ -1246,10 +1412,22 @@ mod tests {
         let (_, rsv61, tlvs61) = vsp::split_value(&msg.elems[8].data).unwrap();
         assert_eq!(rsv61, AP_USER_RSV);
         assert_eq!(tlvs61, vec![(61u16, vec![0x22; 4])]);
-        // private 58 closes the message.
+        // private 58 closes the message; the enable octet follows the policy.
         let (_, rsv58, tlvs58) = vsp::split_value(&msg.elems[9].data).unwrap();
-        assert_eq!(rsv58, AP_PRIV58_RSV);
-        assert_eq!(tlvs58, vec![(58u16, AP_PRIV58_VALUE.to_vec())]);
+        assert_eq!(rsv58, AP_BAND_STEER_RSV);
+        assert_eq!(tlvs58, vec![(58u16, vec![0x01, 0x28, 0x08, 0x0a])]);
+    }
+
+    #[test]
+    fn band_steering_follows_the_policy_switch() {
+        // Captured AC100 record, minus the enable octet.
+        assert_eq!(band_steer_value(true), [0x01, 0x28, 0x08, 0x0a]);
+        assert_eq!(band_steer_value(false), [0x00, 0x28, 0x08, 0x0a]);
+        // The three counts stay inside the ranges the WTP clamps to.
+        let counts = band_steer_value(true);
+        assert!((2..=40).contains(&counts[1]));
+        assert!((1..=8).contains(&counts[2]));
+        assert!(counts[3] <= 100);
     }
 
     #[test]
@@ -1507,6 +1685,7 @@ mod tests {
             timers: (20, 20),
             ac_ip: Ipv4Addr::new(192, 168, 5, 253),
             ap_user: &[],
+            band_steer: false,
         };
         let msg = config_status_response(&inp);
         let tags: Vec<u16> = msg.elems.iter().map(|e| e.tag).collect();
@@ -1580,5 +1759,78 @@ mod tests {
         // A count larger than the records carried is rejected, not half-read.
         assert_eq!(parse_wlan_list(&hex("0000000100000002016d696e696163")), None);
         assert_eq!(parse_wlan_list(&hex("00000001")), None);
+    }
+
+    #[test]
+    fn smart_roam_payload_shape() {
+        let payload = smart_roam_payload(&SmartRoam::default());
+        assert_eq!(payload.len(), 36);
+        assert_eq!(&payload[0..3], &[1, 1, 1]); // 11k / 11v / 11r
+        assert_eq!(payload[4], 0xb5); // 2.4G rssi -75
+        assert_eq!(payload[6], 0xb0); // 2.4G rssi kick threshold -80
+        assert_eq!(payload[11], 0xb5); // 5G rssi -75
+        assert_eq!(payload[13], 0xb0); // 5G rssi kick threshold -80
+        assert_eq!(&payload[17..21], &[5, 5, 3, 0]);
+        assert_eq!(&payload[21..36], &[0u8; 15]);
+    }
+
+    #[test]
+    fn smart_roam_from_policy_maps_rate_thresholds() {
+        let policy = crate::roaming::RoamingPolicy {
+            rate_steer: true,
+            rate: 30,
+            kick_rate: 12,
+            ..crate::roaming::RoamingPolicy::default()
+        };
+        let cfg = SmartRoam::from_policy(&policy);
+        for band in [cfg.band_2g, cfg.band_5g] {
+            assert_eq!(band.sr_rate, 30);
+            assert!(band.rate_kick_en);
+            assert_eq!(band.rate_kick_th, 12);
+        }
+        let payload = smart_roam_payload(&cfg);
+        assert_eq!(&payload[7..10], &[30, 1, 12]);
+        assert_eq!(&payload[14..17], &[30, 1, 12]);
+    }
+
+    #[test]
+    fn smart_roam_element_87_request_carries_payload() {
+        let cfg = SmartRoam::default();
+        let msg = smart_roam_element_87_request(4, &cfg);
+        assert_eq!(msg.hdr.msg_type, MsgType::CONFIG_UPDATE_REQ);
+        let e = elems(&msg);
+        assert_eq!(e.len(), 1);
+        assert_eq!(e[0].0, 87);
+        assert_eq!(e[0].1.len(), 36);
+        assert_eq!(e[0].1, smart_roam_payload(&cfg).to_vec());
+    }
+
+    #[test]
+    fn smart_roam_vendor_payload_request_matches_7ap3602hi() {
+        let cfg = SmartRoam::default();
+        let msg = smart_roam_vendor_payload_request(5, &cfg);
+        assert_eq!(msg.hdr.msg_type, MsgType::CONFIG_UPDATE_REQ);
+        let e = elems(&msg);
+        assert_eq!(e.len(), 1);
+        assert_eq!(e[0].0, 0x0025);
+        assert_eq!(e[0].1.len(), 46);
+        assert_eq!(&e[0].1[0..4], &VENDOR_ID.to_be_bytes());
+        assert_eq!(&e[0].1[4..6], &[0, 0]);
+        assert_eq!(&e[0].1[6..8], &0x0057u16.to_be_bytes());
+        assert_eq!(&e[0].1[8..10], &0x0024u16.to_be_bytes());
+        assert_eq!(&e[0].1[10..], &smart_roam_payload(&cfg)[..]);
+    }
+
+    #[test]
+    fn join_response_capabilities_enable_smart_roam() {
+        let msg = join_response(6, Ipv4Addr::new(192, 168, 1, 1), b"ac", true);
+        let elem = msg
+            .elems
+            .iter()
+            .find(|e| e.tag == MsgElemType::CAPWAP_LOCAL_IPV6_ADDR)
+            .expect("element 50 present");
+        assert_eq!(&elem.data[..4], &[0x02, 0x20, 0x1f, 0x4b]);
+        let caps = u32::from_be_bytes([elem.data[0], elem.data[1], elem.data[2], elem.data[3]]);
+        assert_ne!(caps & 0x0200_0000, 0);
     }
 }

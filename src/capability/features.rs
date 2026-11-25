@@ -207,6 +207,34 @@ impl Feature {
             _ => return None,
         })
     }
+
+    /// Whether the feature only exists inside the WLAN profile the AC pushes.
+    ///
+    /// AKM, cipher and PMF selectors are part of that profile, so an AP that
+    /// reports them as default-on still cannot use them without an AC encoder.
+    pub fn needs_wlan_encoder(self) -> bool {
+        use Feature::*;
+        matches!(
+            self,
+            AkmPsk
+                | AkmPskSha256
+                | AkmEap
+                | AkmEapSha256
+                | AkmEapSuiteB
+                | AkmSae
+                | AkmFtPsk
+                | AkmFtPskSha256
+                | AkmFtEap
+                | AkmFtEapSha256
+                | AkmFtEapSha384
+                | AkmFtSae
+                | CipherCcmp
+                | CipherGcmp256
+                | PmfDisabled
+                | PmfCapable
+                | PmfRequired
+        )
+    }
 }
 
 /// FIT-mode usability level for a feature.
@@ -312,7 +340,9 @@ impl DeviceCaps {
 
     /// Effective FIT-mode level.
     ///
-    /// - AP `Native` means default-on: the AC capability must not lower it.
+    /// - AP `Native` means default-on. It overrides the AC table for AP-local
+    ///   behaviour; a WLAN selector still needs an AC encoder (see
+    ///   [`Feature::needs_wlan_encoder`]).
     /// - AP `AcAssisted` needs an AC push; the result is usable only if the AC
     ///   has the matching implementation.
     /// - AP `ConfigOnly` / `RequiresDataPlane` / `Unsupported` stay unusable.
@@ -325,7 +355,13 @@ impl DeviceCaps {
             FeatureScope::Ac => ac,
             FeatureScope::Ap => ap.unwrap_or(SupportLevel::ConfigOnly),
             FeatureScope::Both => match ap {
-                Some(SupportLevel::Native) => SupportLevel::Native,
+                Some(SupportLevel::Native) => {
+                    if feature.needs_wlan_encoder() && !ac.satisfied() {
+                        ac
+                    } else {
+                        SupportLevel::Native
+                    }
+                }
                 Some(SupportLevel::AcAssisted) => {
                     if ac.satisfied() {
                         SupportLevel::AcAssisted
@@ -407,6 +443,25 @@ mod tests {
         // AP default-on: usable even though this AC cannot push FT.
         let c = caps(Feature::FtPsk, SupportLevel::Native);
         assert_eq!(c.effective(Feature::FtPsk), SupportLevel::Native);
+    }
+
+    #[test]
+    fn wlan_selector_still_needs_an_ac_encoder() {
+        // Default-on enterprise AKM on a TP-Link AP: this AC has no encoder.
+        let c = DeviceCaps {
+            vendor: "tplink".into(),
+            ..caps(Feature::AkmEap, SupportLevel::Native)
+        };
+        assert_eq!(c.effective(Feature::AkmEap), SupportLevel::Unsupported);
+        // AP-local behaviour keeps the AP's native level.
+        let c = DeviceCaps {
+            vendor: "tplink".into(),
+            ..caps(Feature::RrmNeighborReport, SupportLevel::Native)
+        };
+        assert_eq!(
+            c.effective(Feature::RrmNeighborReport),
+            SupportLevel::Native
+        );
     }
 
     #[test]

@@ -67,7 +67,7 @@ tplink | ap1300gi | | ft.eap | unsupported | FT-EAP needs PMK relay; miniac has 
 tplink | ap1300gi | | ft.sae | unsupported | no WPA3/FT-SAE | -
 tplink | ap1300gi | | pmk.ac_relay | ac_assisted | PMK request/inform relayed by the AC | no relay sender in miniac yet
 tplink | ap1300gi | | akm.psk | native | private 9 auth=2 | -
-tplink | ap1300gi | | akm.eap | native | AP WLAN supports WPA2-Enterprise | no AC encoder: private 9 is PSK-only (auth=2)
+tplink | ap1300gi | | akm.eap | native | AP WLAN supports WPA2-Enterprise | AC100 parser accepts option 1 (PSK) only; the dms family (TL-7AP) has its own encoder
 tplink | ap1300gi | | akm.ft_psk | ac_assisted | 11r | AC must enable 11r
 tplink | ap1300gi | | akm.ft_eap | unsupported | FT-EAP needs PMK relay; miniac has no relay sender | keep Not Implemented
 tplink | ap1300gi | | akm.sae | unsupported | no WPA3 | -
@@ -76,29 +76,78 @@ tplink | ap1300gi | | cipher.ccmp | native | private 9 cipher=2 | -
 tplink | ap1300gi | | pmf.capable | unsupported | no WPA3/PMF | -
 tplink | ap1300gi | | pmf.required | unsupported | no WPA3/PMF | -
 tplink | ap1300gi | | steer.rssi_kick | ac_assisted | steer thresholds in the WLAN model | sent via smart-roam
+tplink | ap1300gi | | steer.band_steer | ac_assisted | private 58 band steering saved from the configuration status response (CWSaveConfigureResponseMessage) | client-count based: enable follows the roaming policy, counts stay at AC100's 40/8/10
 
 # --- TP-Link 7AP3602HI ------------------------------------------------------
-# Same smart-roam carrier as AP1300GI (vendor payload type 0x57) but with
-# WPA3/PMF. The 36-byte payload layout is assumed identical to element 87 and
-# still needs on-device validation for this generation.
+# Same smart-roam carrier as AP1300GI (vendor payload type 0x57) with
+# WPA2/WPA3-SAE and 802.1X; the 36-byte payload layout matches element 87 for
+# this generation. The security payload (`SEC_OPTION`) has no PMF field and no
+# SAE-only mode, so `akm.sae` is not usable and PMF cannot be required (the
+# WPA2/WPA3 mixed mode is at least PMF-capable). Band steering has no dms
+# carrier: vendor payload 58 is TPS_INFO here.
 tplink | 7ap3602hi | | rrm.capability_ie | ac_assisted | WLAN configuration carries RM capabilities | sent via smart-roam
 tplink | 7ap3602hi | | rrm.neighbor_report | ac_assisted | AP-local RRM engine | AC must enable it
 tplink | 7ap3602hi | | rrm.beacon_report.active | ac_assisted | AP-local measurement engine | AC must enable it
 tplink | 7ap3602hi | | btm.ap_local | ac_assisted | WLAN configuration carries 11v | AC must push 11v
 tplink | 7ap3602hi | | ft.psk | ac_assisted | WLAN configuration carries 11r | AC must push 11r
 tplink | 7ap3602hi | | ft.eap | unsupported | FT-EAP needs PMK relay; miniac has no relay sender | keep Not Implemented
-tplink | 7ap3602hi | | ft.sae | ac_assisted | WPA3-SAE with FT | 11r switch; FT-SAE AKM not explicitly pushed, verify on device
+tplink | 7ap3602hi | | ft.sae | unsupported | SEC_OPTION has no SAE-only mode, so no FT-SAE AKM | -
 tplink | 7ap3602hi | | pmk.ac_relay | ac_assisted | PMK request/inform relayed by the AC | no relay sender in miniac yet
 tplink | 7ap3602hi | | akm.psk | native | WLAN configuration | -
-tplink | 7ap3602hi | | akm.eap | native | WLAN profile carries the AKM selector | no AC encoder: private 9 is PSK-only
+tplink | 7ap3602hi | | akm.eap | native | WLAN profile carries the AKM selector | pushed as SEC_OPTION enterprise (RADIUS endpoint)
 tplink | 7ap3602hi | | akm.ft_psk | ac_assisted | 11r | AC must enable 11r
 tplink | 7ap3602hi | | akm.ft_eap | unsupported | FT-EAP needs PMK relay; miniac has no relay sender | keep Not Implemented
-tplink | 7ap3602hi | | akm.sae | native | WPA3-SAE | -
-tplink | 7ap3602hi | | akm.ft_sae | ac_assisted | FT-SAE | 11r switch; FT-SAE AKM not explicitly pushed, verify on device
+tplink | 7ap3602hi | | akm.sae | unsupported | SEC_OPTION offers WPA2-PSK (1) and WPA2/WPA3 mixed (4) only; no SAE-only mode | use psk-sae for the transition mode
+tplink | 7ap3602hi | | akm.ft_sae | unsupported | no SAE-only mode, so no FT-SAE AKM | -
 tplink | 7ap3602hi | | cipher.ccmp | native | WLAN configuration | -
-tplink | 7ap3602hi | | pmf.capable | native | WPA3-capable | -
-tplink | 7ap3602hi | | pmf.required | native | WPA3-capable | -
+tplink | 7ap3602hi | | pmf.capable | native | WPA2/WPA3 mixed mode | implied by SEC_OPTION mode 4
+tplink | 7ap3602hi | | pmf.required | config_only | no PMF field in SEC_OPTION; AP default only | the AC cannot require 802.11w
 tplink | 7ap3602hi | | steer.rssi_kick | ac_assisted | steer thresholds in the WLAN model | sent via smart-roam
+tplink | 7ap3602hi | | steer.band_steer | unsupported | no dms vendor payload; id 58 is TPS_INFO | AP-local bandSteer* configuration only
+
+# --- TP-Link 7AP5100HI / 7AP5102HI ------------------------------------------
+# Both run the same dms AC surface (bin/dms key functions byte-identical), so the
+# rows mirror the 7AP3602HI ones. Differences: 11be/MLO radios, 256 stations per
+# radio and a 2.5G uplink; the roaming and security payloads are unchanged.
+tplink | 7ap5100hi | | rrm.capability_ie | ac_assisted | WLAN configuration carries RM capabilities | sent via smart-roam
+tplink | 7ap5100hi | | rrm.neighbor_report | ac_assisted | AP-local RRM engine | AC must enable it
+tplink | 7ap5100hi | | rrm.beacon_report.active | ac_assisted | AP-local measurement engine | AC must enable it
+tplink | 7ap5100hi | | btm.ap_local | ac_assisted | WLAN configuration carries 11v | AC must push 11v
+tplink | 7ap5100hi | | ft.psk | ac_assisted | WLAN configuration carries 11r | AC must push 11r
+tplink | 7ap5100hi | | ft.eap | unsupported | FT-EAP needs PMK relay; miniac has no relay sender | keep Not Implemented
+tplink | 7ap5100hi | | ft.sae | unsupported | SEC_OPTION has no SAE-only mode, so no FT-SAE AKM | -
+tplink | 7ap5100hi | | pmk.ac_relay | ac_assisted | PMK request/inform relayed by the AC | no relay sender in miniac yet
+tplink | 7ap5100hi | | akm.psk | native | WLAN configuration | -
+tplink | 7ap5100hi | | akm.eap | native | WLAN profile carries the AKM selector | pushed as SEC_OPTION enterprise (RADIUS endpoint)
+tplink | 7ap5100hi | | akm.ft_psk | ac_assisted | 11r | AC must enable 11r
+tplink | 7ap5100hi | | akm.ft_eap | unsupported | FT-EAP needs PMK relay; miniac has no relay sender | keep Not Implemented
+tplink | 7ap5100hi | | akm.sae | unsupported | SEC_OPTION offers WPA2-PSK (1) and WPA2/WPA3 mixed (4) only; no SAE-only mode | use psk-sae for the transition mode
+tplink | 7ap5100hi | | akm.ft_sae | unsupported | no SAE-only mode, so no FT-SAE AKM | -
+tplink | 7ap5100hi | | cipher.ccmp | native | WLAN configuration | -
+tplink | 7ap5100hi | | pmf.capable | native | WPA2/WPA3 mixed mode | implied by SEC_OPTION mode 4
+tplink | 7ap5100hi | | pmf.required | config_only | no PMF field in SEC_OPTION; AP default only | the AC cannot require 802.11w
+tplink | 7ap5100hi | | steer.rssi_kick | ac_assisted | steer thresholds in the WLAN model | sent via smart-roam
+tplink | 7ap5100hi | | steer.band_steer | unsupported | no dms vendor payload; the AP has `bandSteer*` locally and no AC id | AP-local configuration only
+
+tplink | 7ap5102hi | | rrm.capability_ie | ac_assisted | WLAN configuration carries RM capabilities | sent via smart-roam
+tplink | 7ap5102hi | | rrm.neighbor_report | ac_assisted | AP-local RRM engine | AC must enable it
+tplink | 7ap5102hi | | rrm.beacon_report.active | ac_assisted | AP-local measurement engine | AC must enable it
+tplink | 7ap5102hi | | btm.ap_local | ac_assisted | WLAN configuration carries 11v | AC must push 11v
+tplink | 7ap5102hi | | ft.psk | ac_assisted | WLAN configuration carries 11r | AC must push 11r
+tplink | 7ap5102hi | | ft.eap | unsupported | FT-EAP needs PMK relay; miniac has no relay sender | keep Not Implemented
+tplink | 7ap5102hi | | ft.sae | unsupported | SEC_OPTION has no SAE-only mode, so no FT-SAE AKM | -
+tplink | 7ap5102hi | | pmk.ac_relay | ac_assisted | PMK request/inform relayed by the AC | no relay sender in miniac yet
+tplink | 7ap5102hi | | akm.psk | native | WLAN configuration | -
+tplink | 7ap5102hi | | akm.eap | native | WLAN profile carries the AKM selector | pushed as SEC_OPTION enterprise (RADIUS endpoint)
+tplink | 7ap5102hi | | akm.ft_psk | ac_assisted | 11r | AC must enable 11r
+tplink | 7ap5102hi | | akm.ft_eap | unsupported | FT-EAP needs PMK relay; miniac has no relay sender | keep Not Implemented
+tplink | 7ap5102hi | | akm.sae | unsupported | SEC_OPTION offers WPA2-PSK (1) and WPA2/WPA3 mixed (4) only; no SAE-only mode | use psk-sae for the transition mode
+tplink | 7ap5102hi | | akm.ft_sae | unsupported | no SAE-only mode, so no FT-SAE AKM | -
+tplink | 7ap5102hi | | cipher.ccmp | native | WLAN configuration | -
+tplink | 7ap5102hi | | pmf.capable | native | WPA2/WPA3 mixed mode | implied by SEC_OPTION mode 4
+tplink | 7ap5102hi | | pmf.required | config_only | no PMF field in SEC_OPTION; AP default only | the AC cannot require 802.11w
+tplink | 7ap5102hi | | steer.rssi_kick | ac_assisted | steer thresholds in the WLAN model | sent via smart-roam
+tplink | 7ap5102hi | | steer.band_steer | unsupported | no dms vendor payload; the AP has `bandSteer*` locally and no AC id | AP-local configuration only
 
 # --- Ruijie RG-AP120-A ------------------------------------------------------
 # 11v needs the data plane (not planned). FT-SHA256 AKMs are absent, so PMF

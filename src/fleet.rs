@@ -316,7 +316,34 @@ impl ProductCapsStore {
             "tp-link" => "tplink",
             other => other,
         };
-        for (m, v) in [(model, version), (model, ""), ("", version), ("", "")] {
+        for (m, v) in [(model, version), (model, "")] {
+            if let Some(c) = self.get(vendor, m, v)? {
+                return Ok(Some(c));
+            }
+        }
+        // The reported model is the full marketing name (`TL-7AP5100HI-PoE`)
+        // while the rows key the model code, so fall back to the normalized
+        // containment the feature registry uses; the longest token wins. This
+        // runs before the vendor wildcard so a registered model keeps its own
+        // limits.
+        if !model.is_empty() {
+            let mut hit: Option<ProductCaps> = None;
+            for c in self.list()? {
+                if c.vendor != vendor || c.model.is_empty() || !c.version.is_empty() {
+                    continue;
+                }
+                if !crate::capability::registry::model_matches(&c.model, model) {
+                    continue;
+                }
+                if hit.as_ref().is_none_or(|h| h.model.len() < c.model.len()) {
+                    hit = Some(c);
+                }
+            }
+            if hit.is_some() {
+                return Ok(hit);
+            }
+        }
+        for (m, v) in [("", version), ("", "")] {
             if let Some(c) = self.get(vendor, m, v)? {
                 return Ok(Some(c));
             }
@@ -753,6 +780,25 @@ mod tests {
             .expect("rg-ap1920 row");
         assert_eq!(ap1920.akm_mask, 0b1011); // open|psk|sae
         assert_eq!(ap1920.pmf_mask, 0b111);
+        // The Wi-Fi 6 TP-Link models are the WPA3/802.1X-capable ones. `sae` is
+        // absent on purpose: their security payload has no SAE-only mode, only
+        // the WPA2/WPA3 transition form (`psk-sae`).
+        let ap3602 = caps
+            .iter()
+            .find(|c| c.model == "7ap3602hi")
+            .expect("7ap3602hi row");
+        assert_eq!(ap3602.akm_mask, 0b1_0111); // open|psk|psk-sae|dot1x
+        assert_eq!(ap3602.pmf_mask, 0b011);
+        assert_eq!(ap3602.client_range, Some(ClientRange { min: 1, max: 63 }));
+        for model in ["7ap5100hi", "7ap5102hi"] {
+            let ap = caps
+                .iter()
+                .find(|c| c.model == model)
+                .unwrap_or_else(|| panic!("{model} row"));
+            assert_eq!(ap.akm_mask, ap3602.akm_mask);
+            assert_eq!(ap.pmf_mask, ap3602.pmf_mask);
+            assert_eq!(ap.client_range, Some(ClientRange { min: 1, max: 256 }));
+        }
     }
 
     #[test]
@@ -793,6 +839,27 @@ mod tests {
         assert!(parse_product_caps(bad_akm).is_err());
         let short = "h3c | | | open,psk\n";
         assert!(parse_product_caps(short).is_err());
+    }
+
+    #[test]
+    fn device_lookup_matches_the_reported_model_name() {
+        // A WTP reports the full marketing name while the data rows key the
+        // model code, so the lookup must still find the specific row.
+        let db = Arc::new(Db::open_in_memory().unwrap());
+        let store = ProductCapsStore::new(db);
+        let caps = store
+            .for_device("tp-link", "TL-7AP5100HI-PoE", "")
+            .unwrap()
+            .expect("7ap5100hi row");
+        assert_eq!(caps.model, "7ap5100hi");
+        assert_eq!(caps.client_range, Some(ClientRange { min: 1, max: 256 }));
+        assert!(caps.supports_akm(Akm::Dot1x));
+        assert!(!caps.supports_akm(Akm::Sae));
+        let ap = store
+            .for_device("tp-link", "TL-AP1300GI-PoE", "")
+            .unwrap()
+            .expect("ap1300gi row");
+        assert_eq!(ap.model, "ap1300gi");
     }
 
     #[test]

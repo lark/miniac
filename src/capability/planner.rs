@@ -200,13 +200,9 @@ pub fn plan_fleet(
                 let need = match intent.security {
                     SsidSecurity::Psk => Some(Feature::AkmFtPskSha256),
                     SsidSecurity::Sae => Some(Feature::AkmFtSae),
-                    SsidSecurity::Eap => {
-                        if caps.effective(Feature::AkmFtSae).satisfied() {
-                            None
-                        } else {
-                            Some(Feature::AkmFtEapSha256)
-                        }
-                    }
+                    // FT-SAE is a different AKM and cannot stand in for the
+                    // SHA-256 FT-EAP selector that an EAP SSID needs under PMF.
+                    SsidSecurity::Eap => Some(Feature::AkmFtEapSha256),
                 };
                 if let Some(need) = need {
                     if !caps.effective(need).satisfied() {
@@ -352,6 +348,14 @@ acme | ap-eap | | akm.ft_sae | unsupported | fixture |
 acme | ap-eap | | pmf.required | native | fixture |
 acme | ap-btm | | steer.rssi_kick | native | fixture | default-on in FIT
 acme | ap-btm | | btm.ap_local | requires_data_plane | fixture |
+tplink | ap-ft-sae | | steer.rssi_kick | native | fixture | default-on in FIT
+tplink | ap-ft-sae | | akm.eap | native | fixture |
+tplink | ap-ft-sae | | akm.ft_eap | native | fixture |
+tplink | ap-ft-sae | | akm.ft_sae | native | fixture |
+tplink | ap-ft-sae | | akm.ft_eap_sha256 | unsupported | fixture |
+tplink | ap-ft-sae | | ft.eap | ac_assisted | fixture | AC must push 11r
+tplink | ap-ft-sae | | pmk.local | native | fixture |
+tplink | ap-ft-sae | | pmf.required | native | fixture |
 ";
 
     fn registry() -> FeatureRegistry {
@@ -437,6 +441,18 @@ acme | ap-btm | | btm.ap_local | requires_data_plane | fixture |
     }
 
     #[test]
+    fn pmf_required_does_not_let_ft_sae_stand_in_for_ft_eap_sha256() {
+        let fleet = [member(1, "tplink", "ap-ft-sae")];
+        let i = intent(Tier::T3Enterprise, SsidSecurity::Eap, Pmf::Required);
+        let plan = plan_fleet(&registry(), &i, FleetMode::BestEffort, &fleet);
+        let p = &plan.members[0];
+        assert!(p
+            .reasons
+            .contains(&ReasonCode::MissingAkm(Feature::AkmFtEapSha256)));
+        assert_eq!(p.ft, None);
+    }
+
+    #[test]
     fn data_plane_btm_is_reported() {
         let p = plan_for("acme", "ap-btm", Tier::T1Responsive);
         assert!(p
@@ -470,20 +486,30 @@ acme | ap-btm | | btm.ap_local | requires_data_plane | fixture |
             .reasons
             .contains(&ReasonCode::DegradedBy(Feature::SteerRssiKick)));
 
-        // TP-Link accepts steering/11r, but this AC has no push path yet.
+        // TP-Link smart-roam carries 11v, so T1 is met natively by BTM.
         let ap1300 = plan_fleet(
             &r,
             &t1,
             FleetMode::BestEffort,
             &[member(1, "tplink", "AP1300GI")],
         );
-        assert!(!ap1300.members[0].eligible);
+        assert!(ap1300.members[0].eligible);
+        assert_eq!(ap1300.members[0].trigger, Some(Feature::BtmApLocal));
 
-        // H3C 11r is ac_assisted too, and the AC cannot push it yet.
+        // H3C 11r now has an AC downlink (mtype 29/33).
         let t2 = intent(Tier::T2Fast, SsidSecurity::Psk, Pmf::Capable);
         let ax60 = plan_fleet(&r, &t2, FleetMode::BestEffort, &[member(1, "h3c", "AX60")]);
-        assert!(!ax60.members[0].eligible);
-        assert!(ax60.members[0]
+        assert!(ax60.members[0].eligible);
+
+        // Ruijie dot11r has no AC path: it stays local-CLI only.
+        let ruijie = plan_fleet(
+            &r,
+            &t2,
+            FleetMode::BestEffort,
+            &[member(1, "ruijie", "RG-AP120-A")],
+        );
+        assert!(!ruijie.members[0].eligible);
+        assert!(ruijie.members[0]
             .reasons
             .contains(&ReasonCode::TierNotMet(Feature::FtPsk)));
     }

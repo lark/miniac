@@ -684,6 +684,27 @@ mod tests {
                 ("tplink".to_string(), String::new(), String::new(), 3, 2),
                 (
                     "tplink".to_string(),
+                    "7ap3602hi".to_string(),
+                    String::new(),
+                    23,
+                    2
+                ),
+                (
+                    "tplink".to_string(),
+                    "7ap5100hi".to_string(),
+                    String::new(),
+                    23,
+                    2
+                ),
+                (
+                    "tplink".to_string(),
+                    "7ap5102hi".to_string(),
+                    String::new(),
+                    23,
+                    2
+                ),
+                (
+                    "tplink".to_string(),
                     "ap1300gi".to_string(),
                     String::new(),
                     3,

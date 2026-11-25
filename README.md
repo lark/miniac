@@ -32,6 +32,9 @@ not been verified.
   scope (all APs or an experience tier), per-AP overrides, and enterprise
   (802.1X) policies with built-in or external RADIUS, gated by each AP's
   effective capability
+- Global roaming policy (802.11k/v/r, band steering, RSSI steering) with a
+  per-AP capability preview, pushed through each vendor's own settings where
+  supported
 - Firmware upload and upgrade (H3C, TP-Link and Ruijie image formats)
 - Client station tracking, forced disconnect, AP reset/disable and LED control
 - Embedded web UI and REST API: loopback-only plaintext HTTP, optional HTTPS,
@@ -297,7 +300,7 @@ The UI is served from `/`; the REST API lives under `/api`:
 - `GET|POST /api/firmware`, `POST /api/devices/{mac}/upgrade`
 - `POST /api/devices/{mac}/config-update`, `/reset`, `/disable`
 - `GET /api/wcfg`, `PUT /api/wcfg/global/radio/{band}`, `POST /api/wcfg/commit`
-- `GET /api/roaming/plan` (dry-run capability plan)
+- `GET /api/roaming/plan` (dry-run capability plan), `GET|PUT /api/roaming/policy`
 - `GET /api/events`
 - `GET|PUT /api/dot1x`, `GET|POST /api/dot1x/users`, `DELETE /api/dot1x/users/{username}`
 - `GET|POST /api/dot1x/ssids`, `DELETE /api/dot1x/ssids/{ssid}`
@@ -354,8 +357,10 @@ Build, test and repository layout notes are in
   other listed models and vendors are experimental.
 - DTLS is server-only; static RSA provides no forward secrecy. Both are
   constraints of the tested firmware, not preferences.
-- Roaming capability planning is available as a dry run
-  (`GET /api/roaming/plan`); roaming settings are not pushed to APs yet.
+- Roaming is pushed through each vendor's own settings (H3C and TP-Link APs
+  only; Ruijie and RFC WTPs keep the policy without a wire path); standard
+  802.11k neighbor reports and 802.11v BSS transition requests are not sent by
+  the AC.
 - The 802.1X authenticator and PKI are API-managed: the embedded UI does not
   cover them, and the AC does not push per-SSID 802.1X/AAA settings to APs yet.
 - Plaintext HTTP is loopback-only; any off-loopback listener requires HTTPS and

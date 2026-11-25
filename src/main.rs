@@ -208,6 +208,21 @@ async fn main() -> Result<()> {
     let wcfg = Arc::new(wcfg::WirelessConfigStore::new(db.clone())); // global wireless config + overrides + pending set
     let caps = Arc::new(fleet::ProductCapsStore::new(db.clone())); // product capability registry for the security recommender
     let features = Arc::new(capability::registry::FeatureRegistry::from_db(&db)?); // AP-side 11k/v/r feature registry
+    // Global roaming policy: DB-backed once the web plane saves it; the [h3c]
+    // settings only seed the first run so existing deployments keep their values.
+    let roaming_defaults = roaming::RoamingPolicy {
+        band_steer: settings.h3c.band_navigation != 0,
+        rssi_steer: settings.h3c.roaming != 0,
+        rssi: settings.h3c.roaming_rssi,
+        kick_rssi: settings.h3c.forbidden_rssi,
+        period: settings.h3c.roaming_period,
+        dot11r: settings.h3c.dot11r != 0,
+        ..roaming::RoamingPolicy::default()
+    };
+    let roaming_policy = Arc::new(roaming::RoamingPolicyStore::new(
+        db.clone(),
+        roaming_defaults,
+    )?);
     info!("[*] persistence ready (miniac.db)");
     logx::system("persistence initialized (miniac.db)".to_string());
 
@@ -230,6 +245,7 @@ async fn main() -> Result<()> {
         wcfg.clone(),
         caps.clone(),
         features.clone(),
+        roaming_policy.clone(),
     ));
     {
         let web_settings = settings.web.clone();
@@ -326,6 +342,7 @@ async fn main() -> Result<()> {
             wtp_cmd_reg.clone(),
             wcfg.clone(),
             features.clone(),
+            roaming_policy.clone(),
             dot1x.clone(),
             source.clone(),
             settings.h3c,
@@ -359,6 +376,7 @@ async fn run_control_socket(
     wtp_cmd_reg: Arc<wtpcmd::WtpCmdRegistry>,
     wcfg: Arc<wcfg::WirelessConfigStore>,
     features: Arc<capability::registry::FeatureRegistry>,
+    roaming_policy: Arc<roaming::RoamingPolicyStore>,
     dot1x: Arc<security::creds::Dot1xStore>,
     source: Arc<settings::SourceFilter>,
     h3c: settings::H3cSettings,
@@ -485,6 +503,7 @@ async fn run_control_socket(
                 wtp_cmd_reg.clone(),
                 wcfg.clone(),
                 features.clone(),
+                roaming_policy.clone(),
                 dot1x.clone(),
                 ac_ips[0],
                 h3c,
@@ -586,6 +605,7 @@ async fn start_new_session(
     wtp_cmd: Arc<wtpcmd::WtpCmdRegistry>,
     wcfg: Arc<wcfg::WirelessConfigStore>,
     features: Arc<capability::registry::FeatureRegistry>,
+    roaming_policy: Arc<roaming::RoamingPolicyStore>,
     dot1x: Arc<security::creds::Dot1xStore>,
     ac_ip: Ipv4Addr,
     h3c: settings::H3cSettings,
@@ -600,7 +620,7 @@ async fn start_new_session(
         info!("[*] with {}: session thread spawned ({:?})", peer, profile);
         if let Err(e) = handle_session(
             peer, profile, rx, sock_clone, conf_clone, devices, radios, stations, fw, fw_policy,
-            upgrade, cfg_update, wtp_cmd, wcfg, features, dot1x, ac_ip, h3c,
+            upgrade, cfg_update, wtp_cmd, wcfg, features, roaming_policy, dot1x, ac_ip, h3c,
         )
         .await
         {
@@ -928,6 +948,7 @@ async fn handle_session(
     wtp_cmd: Arc<wtpcmd::WtpCmdRegistry>,
     wcfg: Arc<wcfg::WirelessConfigStore>,
     features: Arc<capability::registry::FeatureRegistry>,
+    roaming_policy: Arc<roaming::RoamingPolicyStore>,
     dot1x: Arc<security::creds::Dot1xStore>,
     ac_ip: Ipv4Addr,
     h3c: settings::H3cSettings,
@@ -1430,7 +1451,15 @@ async fn handle_session(
                             } else {
                                 None
                             };
-                            let fe31 = (h3c.band_navigation != 0).then_some(h3c.band_navigation);
+                            // fe31 (band navigation) rides when either the [h3c]
+                            // setting or the global roaming policy asks for it.
+                            let fe31 = if h3c.band_navigation != 0 {
+                                Some(h3c.band_navigation)
+                            } else if roaming_policy.get().band_steer {
+                                Some(1)
+                            } else {
+                                None
+                            };
                             // LED state is remembered per device: the web toggle
                             // stores it even when the AP is offline, so a WTP that
                             // reboots gets its saved state (typically "off") in
@@ -1458,6 +1487,7 @@ async fn handle_session(
                                             timers: (20, 20),
                                             ac_ip,
                                             ap_user: &[],
+                                            band_steer: roaming_policy.get().band_steer,
                                         },
                                     )
                                 }
@@ -1478,6 +1508,10 @@ async fn handle_session(
                                         fe28,
                                         fe31,
                                         led,
+                                        roaming: Some(vendor::h3c::H3cRoaming::from_policy(
+                                            &roaming_policy.get(),
+                                            h3c.forbidden_join != 0,
+                                        )),
                                     },
                                 ),
                             };
@@ -1621,6 +1655,39 @@ async fn handle_session(
                                     );
                                     ctx.burst_msg(req.encode_for(frame(profile)));
                                 }
+                                // Smart-roam (11k/11v/11r + RSSI/rate kick) is a
+                                // mtype 7 follow-up. The two generations carry it
+                                // differently: 7AP uses vendor payload type 0x57,
+                                // AP1300GI uses top-level element 87. The 7AP
+                                // parser expands the same 36-byte payload into its
+                                // 0x128 steer model.
+                                let model = devices
+                                    .get(mac)?
+                                    .and_then(|d| d.model)
+                                    .unwrap_or_default();
+                                if model.is_empty() {
+                                    warn!(
+                                        "[!] {}: model unknown; falling back to element 87 for smart-roam",
+                                        peer
+                                    );
+                                }
+                                // Pushed on every configuration snapshot rather
+                                // than only on policy changes: an AP reboot
+                                // restores its own smart-roam defaults.
+                                let roam =
+                                    vendor::tplink::SmartRoam::from_policy(&roaming_policy.get());
+                                let req = if model.to_ascii_uppercase().contains("7AP") {
+                                    vendor::tplink::smart_roam_vendor_payload_request(
+                                        ctx.next_seq(),
+                                        &roam,
+                                    )
+                                } else {
+                                    vendor::tplink::smart_roam_element_87_request(
+                                        ctx.next_seq(),
+                                        &roam,
+                                    )
+                                };
+                                ctx.burst_msg(req.encode_for(frame(profile)));
                                 // Re-apply the remembered LED setting: an AP
                                 // restart resets its LED, so the last state the
                                 // operator chose (or the WTP reported) is pushed
@@ -2049,7 +2116,54 @@ async fn handle_session(
                             // H3C WTPs answer with tag 33 (Result Code) as a 4-byte
                             // big-endian value (AX60 CWAssembleConfigurationUpdateResponse
                             // 0x3029c); 0 means applied, non-zero rejects the update.
+                            // In Run state the same response also carries the
+                            // RFC 5415 §9.1 image-announcement result.
                             match vendor::h3c::ConfigUpdateResp::decode(&msg) {
+                                Ok(resp)
+                                    if fw_upgrade.state == firmware::UpgradeState::Announced =>
+                                {
+                                    // RFC 5415 §9.1: the WTP answers the image
+                                    // announcement with result 0 (start download),
+                                    // 17 "Image Already Present" (reset into it) or
+                                    // another non-zero rejection (abort).
+                                    if resp.is_success() {
+                                        info!(
+                                            "[>] to {}: image announced; awaiting Initiate Download",
+                                            peer
+                                        );
+                                    } else {
+                                        let name = match fw_upgrade.image_id.as_ref() {
+                                            Some(id) => id.name.clone(),
+                                            None => RESET_IMAGE_NAME.to_vec(),
+                                        };
+                                        fw_upgrade.abort();
+                                        if resp.result_code == 17 {
+                                            logx::firmware(format!(
+                                                "WTP {} already holds the announced image; reset requested",
+                                                peer
+                                            ));
+                                            if let Some(id) = fw_record_id.take() {
+                                                if let Err(e) = fw.mark_done(id) {
+                                                    warn!("[!] firmware mark_done failed: {}", e);
+                                                }
+                                            }
+                                            let reset = profile.reset_request(ctx.next_seq(), &name);
+                                            let buf = reset.encode_for(frame(profile));
+                                            capdtls.write(&buf).await?;
+                                            ctx.set_last_sent(&reset, buf);
+                                            fw_upgrade.reset_sent();
+                                        } else {
+                                            warn!(
+                                                "[!] from {}: image announcement rejected (result {})",
+                                                peer, resp.result_code
+                                            );
+                                            logx::firmware(format!(
+                                                "firmware download to {} refused by the WTP (result {})",
+                                                peer, resp.result_code
+                                            ));
+                                        }
+                                    }
+                                }
                                 Ok(resp) if resp.is_success() => {
                                     cfg_status.mark_acked(cfg_status.pending().collect::<Vec<u16>>());
                                     // Acknowledged: this WTP's materialized config is
@@ -2067,28 +2181,6 @@ async fn handle_session(
                                         "WTP {} rejected configuration update (result {})",
                                         peer, resp.result_code
                                     ));
-                                    // H3C M60: Result 17 "Image Already Present"
-                                    // makes the AC reset the WTP at once instead
-                                    // of downloading (`CWSaveConfigurationUpdate-
-                                    // ResponseMessage` 0x1002c6bc -> `sub_100315b0`).
-                                    if profile == vendor::profile::VendorProfile::H3c
-                                        && resp.result_code == 17
-                                        && fw_upgrade.state == firmware::UpgradeState::Announced
-                                    {
-                                        let name = match fw_upgrade.image_id.as_ref() {
-                                            Some(id) => id.name.clone(),
-                                            None => RESET_IMAGE_NAME.to_vec(),
-                                        };
-                                        let req = profile.reset_request(ctx.next_seq(), &name);
-                                        let buf = req.encode_for(frame(profile));
-                                        capdtls.write(&buf).await?;
-                                        ctx.set_last_sent(&req, buf);
-                                        fw_upgrade.reset_sent();
-                                        logx::firmware(format!(
-                                            "image already present on {}; reset requested",
-                                            peer
-                                        ));
-                                    }
                                 }
                                 Err(e) => warn!("[!] from {}: malformed config update resp: {}", peer, e),
                             }
@@ -2301,47 +2393,6 @@ async fn handle_session(
                                     ));
                                     fw_upgrade.finish();
                                 }
-                            }
-                        }
-
-                        // RFC 5415 9.1 (Run state): the Configuration Update
-                        // Response confirms the announced image or reports that
-                        // the WTP already holds it.
-                        (WtpState::Run, MsgType::CONFIG_UPDATE_RESP) => {
-                            if fw_upgrade.state != firmware::UpgradeState::Announced {
-                                debug!("[<] from {}: config update resp (seq {})", peer, seq);
-                                continue;
-                            }
-                            let code = vendor::h3c::result_code(&msg).unwrap_or(0);
-                            if code == 0 {
-                                info!("[>] to {}: image announced; awaiting Initiate Download", peer);
-                                continue;
-                            }
-                            let name = match fw_upgrade.image_id.as_ref() {
-                                Some(id) => id.name.clone(),
-                                None => RESET_IMAGE_NAME.to_vec(),
-                            };
-                            fw_upgrade.abort();
-                            if code == 17 {
-                                // Image Already Present: skip the transfer and
-                                // reset the WTP into that image.
-                                logx::firmware(format!(
-                                    "WTP {} already holds the announced image; reset requested",
-                                    peer
-                                ));
-                                if let Some(id) = fw_record_id.take() {
-                                    let _ = fw.mark_done(id);
-                                }
-                                let reset = profile.reset_request(ctx.next_seq(), &name);
-                                let buf = reset.encode_for(frame(profile));
-                                capdtls.write(&buf).await?;
-                                ctx.set_last_sent(&reset, buf);
-                            } else {
-                                warn!("[!] from {}: image announcement rejected (result {})", peer, code);
-                                logx::firmware(format!(
-                                    "firmware download to {} refused by the WTP (result {})",
-                                    peer, code
-                                ));
                             }
                         }
 
@@ -2600,18 +2651,118 @@ async fn handle_session(
                         // The LED element has a vendor-specific wire form (H3C tag
                         // 0xfdf4, TP-Link private 57 inside element 37); every
                         // other push keeps the vendor-neutral builder.
-                        let req = match elems.as_slice() {
-                            [crate::vendor::h3c::ConfigUpdateElem::Led(v)] => {
-                                profile.led_update_request(ctx.next_seq(), *v != 0)
+                        let h3c_roaming = profile == vendor::profile::VendorProfile::H3c
+                            && matches!(
+                                elems.as_slice(),
+                                [crate::vendor::h3c::ConfigUpdateElem::Roaming(_)]
+                            );
+                        if h3c_roaming {
+                            // AX60 ignores tag 0xfdf7 inside mtype 7. Runtime
+                            // roaming changes must use mtype 29 (fe0c/fe1a) and
+                            // mtype 33 (fe1b); the other fields come from the
+                            // [h3c] settings the session was started with.
+                            let enabled = match elems.as_slice() {
+                                [crate::vendor::h3c::ConfigUpdateElem::Roaming(v)] => *v != 0,
+                                _ => unreachable!(),
+                            };
+                            let cfg = {
+                                let mut cfg = vendor::h3c::H3cRoaming::from_policy(
+                                    &roaming_policy.get(),
+                                    h3c.forbidden_join != 0,
+                                );
+                                cfg.enabled = enabled;
+                                cfg
+                            };
+                            // These H3C setters are not acknowledged in the
+                            // capture, so they are fire-and-forget: tracking
+                            // them in `last_sent` would retransmit forever.
+                            for req in [
+                                vendor::h3c::set_wlan_roaming_request(ctx.next_seq(), cfg),
+                                vendor::h3c::set_wlan_protocol_roaming_request(
+                                    ctx.next_seq(),
+                                    cfg.ft,
+                                ),
+                            ] {
+                                let buf = req.encode_for(frame(profile));
+                                capdtls.write(&buf).await?;
                             }
-                            _ => config::config_update(ctx.next_seq(), &[], &elems),
-                        };
-                        // Remember which tags are now outstanding so the response
-                        // handler can confirm (or reject) the push.
-                        cfg_status.mark_pushed(elems.iter().map(|e| e.tag()));
-                        let buf = req.encode_for(frame(profile));
-                        capdtls.write(&buf).await?;
-                        ctx.set_last_sent(&req, buf);
+                        } else {
+                            let req = match elems.as_slice() {
+                                [crate::vendor::h3c::ConfigUpdateElem::Led(v)] => {
+                                    profile.led_update_request(ctx.next_seq(), *v != 0)
+                                }
+                                _ => config::config_update(ctx.next_seq(), &[], &elems),
+                            };
+                            // Remember which tags are now outstanding so the
+                            // response handler can confirm (or reject) the push.
+                            cfg_status.mark_pushed(elems.iter().map(|e| e.tag()));
+                            let buf = req.encode_for(frame(profile));
+                            capdtls.write(&buf).await?;
+                            ctx.set_last_sent(&req, buf);
+                        }
+                    }
+                    Some(config::ConfigUpdateCmd::Roaming { policy }) => {
+                        info!("[>] to {}: global roaming policy update", peer);
+                        match profile {
+                            vendor::profile::VendorProfile::H3c => {
+                                let cfg = vendor::h3c::H3cRoaming::from_policy(
+                                    &policy,
+                                    h3c.forbidden_join != 0,
+                                );
+                                // Fire-and-forget: the setters return no
+                                // acknowledgement, so they must not be tracked
+                                // in `last_sent` or they would retransmit
+                                // forever.
+                                for req in [
+                                    vendor::h3c::set_wlan_roaming_request(ctx.next_seq(), cfg),
+                                    vendor::h3c::set_wlan_protocol_roaming_request(
+                                        ctx.next_seq(),
+                                        cfg.ft,
+                                    ),
+                                ] {
+                                    let buf = req.encode_for(frame(profile));
+                                    capdtls.write(&buf).await?;
+                                }
+                            }
+                            vendor::profile::VendorProfile::TpLink => {
+                                let mac = ctx.mac.unwrap_or([0; 6]);
+                                let model = devices
+                                    .get(mac)?
+                                    .and_then(|d| d.model)
+                                    .unwrap_or_default();
+                                let roam = vendor::tplink::SmartRoam::from_policy(&policy);
+                                let (req, tag) =
+                                    if model.to_ascii_uppercase().contains("7AP") {
+                                        (
+                                            vendor::tplink::smart_roam_vendor_payload_request(
+                                                ctx.next_seq(),
+                                                &roam,
+                                            ),
+                                            MsgElemType::VENDOR_SPECIFIC_PAYLOAD,
+                                        )
+                                    } else {
+                                        (
+                                            vendor::tplink::smart_roam_element_87_request(
+                                                ctx.next_seq(),
+                                                &roam,
+                                            ),
+                                            87,
+                                        )
+                                    };
+                                cfg_status.mark_pushed([tag]);
+                                let buf = req.encode_for(frame(profile));
+                                capdtls.write(&buf).await?;
+                                ctx.set_last_sent(&req, buf);
+                            }
+                            other => {
+                                // Ruijie 11r is CLI-only and 11v needs the data
+                                // plane; RFC WTPs have no carrier either.
+                                info!(
+                                    "[i] to {}: roaming policy stored; no AC wire path for {:?}",
+                                    peer, other
+                                );
+                            }
+                        }
                     }
                     None => {}
                 }

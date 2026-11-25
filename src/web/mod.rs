@@ -49,6 +49,7 @@ use crate::device::{self, DeviceStore};
 use crate::firmware::{FirmwarePolicy, FirmwareStore, UpgradeCmd, UpgradeRegistry};
 use crate::logx;
 use crate::radio::{H3cRadioHeader, RadioStore, RadioWlan};
+use crate::roaming::{RoamingPolicy, RoamingPolicyStore};
 use crate::security::ProfileStore;
 use crate::security::certs::CertStore;
 use crate::security::shares::ShareStore;
@@ -81,6 +82,8 @@ pub struct AppData {
     pub caps: Arc<ProductCapsStore>,
     /// AP-side 11k/v/r feature registry, read by the roaming planner.
     pub features: Arc<FeatureRegistry>,
+    /// Global roaming policy (DB-backed, pushed to live APs on save).
+    pub roaming_policy: Arc<RoamingPolicyStore>,
 }
 
 impl AppData {
@@ -100,6 +103,7 @@ impl AppData {
         wcfg: Arc<WirelessConfigStore>,
         caps: Arc<ProductCapsStore>,
         features: Arc<FeatureRegistry>,
+        roaming_policy: Arc<RoamingPolicyStore>,
     ) -> Self {
         AppData {
             devices,
@@ -117,6 +121,7 @@ impl AppData {
             wcfg,
             caps,
             features,
+            roaming_policy,
         }
     }
 }
@@ -243,6 +248,10 @@ fn router(state: Arc<AppData>) -> Router {
         .route("/api/wcfg/commit", post(commit_wcfg))
         .route("/api/wcfg/security/recommend", get(recommend_security))
         .route("/api/roaming/plan", get(roaming_plan))
+        .route(
+            "/api/roaming/policy",
+            get(roaming_policy_get).put(roaming_policy_put),
+        )
         .route("/api/events", get(list_events))
         .merge(dot1x_certs::admin_routes())
         .merge(dot1x_certs::public_routes())
@@ -2729,13 +2738,28 @@ struct RoamingPlanQuery {
 #[derive(Serialize)]
 struct RoamingReasonDto {
     code: &'static str,
+    /// Feature token the reason points at, when there is one. The frontend
+    /// localizes these instead of parsing the English `message`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    feature: Option<&'static str>,
     message: String,
 }
 
 impl From<&ReasonCode> for RoamingReasonDto {
     fn from(r: &ReasonCode) -> Self {
+        let feature = match r {
+            ReasonCode::TierNotMet(f)
+            | ReasonCode::DegradedBy(f)
+            | ReasonCode::AcNotImplemented(f)
+            | ReasonCode::NoAcChannel(f)
+            | ReasonCode::MissingAkm(f)
+            | ReasonCode::RequiresDataPlane(f)
+            | ReasonCode::FirmwareConflict(f) => Some(f.as_str()),
+            _ => None,
+        };
         RoamingReasonDto {
             code: r.code(),
+            feature,
             message: r.message(),
         }
     }
@@ -2797,6 +2821,124 @@ fn parse_or<T>(
         None => Ok(default),
         Some(v) => parse(v).ok_or_else(|| ApiError::bad_request(format!("invalid {what} '{v}'"))),
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RoamingPolicyDto {
+    pub dot11k: bool,
+    pub dot11v: bool,
+    pub dot11r: bool,
+    pub band_steer: bool,
+    pub rssi_steer: bool,
+    pub rssi: i32,
+    pub kick_rssi: i32,
+    #[serde(default)]
+    pub rate_steer: bool,
+    #[serde(default = "crate::roaming::default_rate_threshold")]
+    pub rate: u8,
+    #[serde(default = "crate::roaming::default_kick_rate_threshold")]
+    pub kick_rate: u8,
+    pub period: u32,
+    pub tier: String,
+    pub mode: String,
+}
+
+impl From<RoamingPolicy> for RoamingPolicyDto {
+    fn from(p: RoamingPolicy) -> Self {
+        Self {
+            dot11k: p.dot11k,
+            dot11v: p.dot11v,
+            dot11r: p.dot11r,
+            band_steer: p.band_steer,
+            rssi_steer: p.rssi_steer,
+            rssi: p.rssi,
+            kick_rssi: p.kick_rssi,
+            rate_steer: p.rate_steer,
+            rate: p.rate,
+            kick_rate: p.kick_rate,
+            period: p.period,
+            tier: p.tier,
+            mode: p.mode,
+        }
+    }
+}
+
+impl From<RoamingPolicyDto> for RoamingPolicy {
+    fn from(p: RoamingPolicyDto) -> Self {
+        Self {
+            dot11k: p.dot11k,
+            dot11v: p.dot11v,
+            dot11r: p.dot11r,
+            band_steer: p.band_steer,
+            rssi_steer: p.rssi_steer,
+            rssi: p.rssi,
+            kick_rssi: p.kick_rssi,
+            rate_steer: p.rate_steer,
+            rate: p.rate,
+            kick_rate: p.kick_rate,
+            period: p.period,
+            tier: p.tier,
+            mode: p.mode,
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct RoamingPolicySaveDto {
+    policy: RoamingPolicyDto,
+    /// Approved APs with a live session that received the push.
+    pushed: usize,
+    /// Approved APs that are not connected; they get the policy on next join.
+    offline: usize,
+}
+
+async fn roaming_policy_get(State(st): State<Arc<AppData>>) -> Json<RoamingPolicyDto> {
+    Json(st.roaming_policy.get().into())
+}
+
+async fn roaming_policy_put(
+    State(st): State<Arc<AppData>>,
+    Json(body): Json<RoamingPolicyDto>,
+) -> Result<Json<RoamingPolicySaveDto>, ApiError> {
+    let policy: RoamingPolicy = body.into();
+    if let Err(e) = policy.validate() {
+        return Err(ApiError::bad_request(e.to_string()));
+    }
+    st.roaming_policy.set(policy.clone())?;
+
+    let mut pushed = 0;
+    let mut offline = 0;
+    for d in st.devices.list()?.into_iter().filter(|d| d.approved) {
+        if st.cfg_update.trigger(
+            d.mac,
+            ConfigUpdateCmd::Roaming {
+                policy: policy.clone(),
+            },
+        ) {
+            pushed += 1;
+        } else {
+            offline += 1;
+        }
+    }
+    logx::system(format!(
+        "roaming policy updated: dot11k={} dot11v={} dot11r={} band_steer={} rssi_steer={} rssi={} kick={} rate_steer={} rate={} kick_rate={} period={}",
+        policy.dot11k,
+        policy.dot11v,
+        policy.dot11r,
+        policy.band_steer,
+        policy.rssi_steer,
+        policy.rssi,
+        policy.kick_rssi,
+        policy.rate_steer,
+        policy.rate,
+        policy.kick_rate,
+        policy.period
+    ));
+    Ok(Json(RoamingPolicySaveDto {
+        policy: policy.into(),
+        pushed,
+        offline,
+    }))
 }
 
 /// Dry-run roaming plan: classify every approved AP against a tier and SSID
@@ -3410,6 +3552,13 @@ mod tests {
             Arc::new(WirelessConfigStore::new(db.clone())),
             Arc::new(ProductCapsStore::new(db.clone())),
             Arc::new(FeatureRegistry::from_db(&db).unwrap()),
+            Arc::new(
+                crate::roaming::RoamingPolicyStore::new(
+                    db.clone(),
+                    crate::roaming::RoamingPolicy::default(),
+                )
+                .unwrap(),
+            ),
         ))
     }
 
@@ -4153,6 +4302,75 @@ mod tests {
             )
             .await
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn roaming_policy_round_trips_and_validates() {
+        let state = test_state();
+        let mac = [1, 2, 3, 4, 5, 7];
+        state
+            .devices
+            .register(mac, Some("10.0.0.10"), None, Some("acme"), Some("ap-basic"), "discovery")
+            .unwrap();
+        state.devices.approve(mac).unwrap();
+        let app = router(state.clone());
+
+        // GET returns the built-in defaults (11r off).
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/roaming/policy")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        let p: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(p["dot11k"], true);
+        assert_eq!(p["dot11r"], false);
+
+        // kick_rssi above rssi is rejected before anything is stored.
+        let res = put_json(
+            &app,
+            "/api/roaming/policy",
+            serde_json::json!({
+                "dot11k": true, "dot11v": true, "dot11r": true,
+                "band_steer": false, "rssi_steer": false,
+                "rssi": -80, "kick_rssi": -70, "period": 1200,
+                "tier": "T2", "mode": "best_effort"
+            }),
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(state.roaming_policy.get().dot11r, false);
+
+        // A valid policy is stored in memory + DB; the approved AP has no live
+        // session, so it is counted offline.
+        let res = put_json(
+            &app,
+            "/api/roaming/policy",
+            serde_json::json!({
+                "dot11k": true, "dot11v": true, "dot11r": true,
+                "band_steer": true, "rssi_steer": true,
+                "rssi": -70, "kick_rssi": -80, "period": 600,
+                "rate_steer": true, "rate": 30, "kick_rate": 12,
+                "tier": "T2", "mode": "strict"
+            }),
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        let saved: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(saved["pushed"], 0);
+        assert_eq!(saved["offline"], 1);
+        let got = state.roaming_policy.get();
+        assert!(got.dot11r && got.band_steer && got.rssi_steer);
+        assert_eq!((got.rssi, got.kick_rssi, got.period), (-70, -80, 600));
+        assert!(got.rate_steer);
+        assert_eq!((got.rate, got.kick_rate), (30, 12));
     }
 
     #[tokio::test]

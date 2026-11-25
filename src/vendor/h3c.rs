@@ -581,6 +581,61 @@ impl ConfigStatusReq {
     }
 }
 
+/// Roaming policy carried by the private fe0c / fe1a / fe1b elements.
+///
+/// `fe0c` is four u32 BE words `[roaming_en, roaming_rssi, forbidden_join_en,
+/// forbidden_join_rssi]`, `fe1a` is the roaming period and `fe1b` the 802.11r
+/// (fast transition) switch. The defaults mirror the M60 AC snapshot, whose
+/// word0 is 0 (RSSI roaming disabled), with the thresholds it advertises.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct H3cRoaming {
+    pub enabled: bool,
+    pub rssi: i32,
+    pub forbidden: bool,
+    pub forbidden_rssi: i32,
+    pub period: u32,
+    pub ft: bool,
+}
+
+impl Default for H3cRoaming {
+    fn default() -> Self {
+        H3cRoaming {
+            enabled: false,
+            rssi: -75,
+            forbidden: false,
+            forbidden_rssi: -80,
+            period: 1200,
+            ft: false,
+        }
+    }
+}
+
+impl H3cRoaming {
+    /// Map the global policy to the fe0c/fe1a/fe1b record. H3C has no separate
+    /// kick threshold, so the policy's `kick_rssi` fills the forbidden-join
+    /// threshold and `forbidden` switches it on.
+    pub fn from_policy(p: &crate::roaming::RoamingPolicy, forbidden: bool) -> Self {
+        Self {
+            enabled: p.rssi_steer,
+            rssi: p.rssi,
+            forbidden,
+            forbidden_rssi: p.kick_rssi,
+            period: p.period,
+            ft: p.dot11r,
+        }
+    }
+
+    /// Value of the fe0c element: four u32 BE words.
+    fn fe0c_value(&self) -> [u8; 16] {
+        let mut v = [0u8; 16];
+        v[0..4].copy_from_slice(&u32::from(self.enabled).to_be_bytes());
+        v[4..8].copy_from_slice(&self.rssi.to_be_bytes());
+        v[8..12].copy_from_slice(&u32::from(self.forbidden).to_be_bytes());
+        v[12..16].copy_from_slice(&self.forbidden_rssi.to_be_bytes());
+        v
+    }
+}
+
 /// Inputs for `config_status_response`: the message sequence to echo, the AC
 /// addresses to advertise and the per-radio/WLAN config to push.
 pub struct ConfigStatusResp<'a> {
@@ -601,6 +656,9 @@ pub struct ConfigStatusResp<'a> {
     /// Remembered AP LED state, emitted as the 0xfdf4 element (u32 BE) when
     /// known. `None` leaves the WTP's own default (LED on) untouched.
     pub led: Option<bool>,
+    /// Roaming policy for fe0c / fe1a / fe1b. `None` keeps the historical
+    /// hardcoded bytes (RSSI roaming off at -75, no forbidden join, 1200, no 11r).
+    pub roaming: Option<H3cRoaming>,
 }
 
 /// M60 0xfe0b private element value (96B): three 32B slots
@@ -648,15 +706,24 @@ pub fn config_status_response(inp: &ConfigStatusResp<'_>) -> CtrlMsg {
     }
     m = m.add_elem(0x0017, &[0x00, 0x00, 0x00, 0x0a]);
     m = m.add_elem(0xfe0b, &M60_FE0B);
-    m = m.add_elem(
-        0xfe0c,
-        &[
-            0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xb5, 0x00, 0x00,
-            0x00, 0x00, 0xff, 0xff, 0xff, 0xb0,
-        ],
-    );
-    m = m.add_elem(0xfe1a, &[0x00, 0x00, 0x04, 0xb0]);
-    m = m.add_elem(0xfe1b, &[0u8; 4]);
+    match inp.roaming {
+        Some(r) => {
+            m = m.add_elem(0xfe0c, &r.fe0c_value());
+            m = m.add_elem(0xfe1a, &r.period.to_be_bytes());
+            m = m.add_elem(0xfe1b, &u32::from(r.ft).to_be_bytes());
+        }
+        None => {
+            m = m.add_elem(
+                0xfe0c,
+                &[
+                    0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xb5, 0x00, 0x00,
+                    0x00, 0x00, 0xff, 0xff, 0xff, 0xb0,
+                ],
+            );
+            m = m.add_elem(0xfe1a, &[0x00, 0x00, 0x04, 0xb0]);
+            m = m.add_elem(0xfe1b, &[0u8; 4]);
+        }
+    }
     m = m.add_elem(0xfe0d, &[0u8; 4]);
     // Advanced radio features: the M60 AC omits fe28 (OFDMA/MU-MIMO) and
     // fe31 (band navigation) entirely when their values are all zero, so
@@ -693,6 +760,20 @@ pub fn config_status_response(inp: &ConfigStatusResp<'_>) -> CtrlMsg {
         m = m.add_elem(CFG_LED, &u32::from(on).to_be_bytes());
     }
     m
+}
+
+/// Build a runtime WLAN roaming update (mtype 29) carrying the fe0c policy and
+/// the fe1a period. The AX60 applies these while running, without a reboot.
+pub fn set_wlan_roaming_request(seq: u32, cfg: H3cRoaming) -> CtrlMsg {
+    CtrlMsg::new(29, seq)
+        .add_elem(0xfe0c, &cfg.fe0c_value())
+        .add_elem(0xfe1a, &cfg.period.to_be_bytes())
+}
+
+/// Build a runtime WLAN protocol roaming update (mtype 33) toggling 802.11r
+/// through the fe1b element.
+pub fn set_wlan_protocol_roaming_request(seq: u32, ft: bool) -> CtrlMsg {
+    CtrlMsg::new(33, seq).add_elem(0xfe1b, &u32::from(ft).to_be_bytes())
 }
 
 // ---------------------------------------------------------------------------
@@ -1166,6 +1247,7 @@ mod tests {
             fe28: None,
             fe31: None,
             led: Some(false),
+            roaming: None,
         });
         // M60 element order, no RFC base elements / tag31 / type55.
         let tags: Vec<u16> = resp.elems.iter().map(|e| e.tag).collect();
@@ -1224,6 +1306,7 @@ mod tests {
                 fe28,
                 fe31,
                 led: None,
+                roaming: None,
             });
             let tags: Vec<u16> = resp.elems.iter().map(|e| e.tag).collect();
             assert_eq!(
@@ -1249,6 +1332,95 @@ mod tests {
                 assert_eq!(e.data, vec![0, 0, 0, 1], "{name}: fe31 value");
             }
         }
+    }
+
+    #[test]
+    fn roaming_fe0c_encoding() {
+        // Defaults mirror the M60 snapshot: roaming off (word0 = 0), -75,
+        // forbidden off, -80.
+        assert_eq!(H3cRoaming::default().fe0c_value(), [0, 0, 0, 0, 0xff, 0xff, 0xff, 0xb5, 0, 0, 0, 0, 0xff, 0xff, 0xff, 0xb0]);
+        // The enable words are u32 BE 0/1 and the thresholds are i32 BE.
+        let cfg = H3cRoaming {
+            enabled: true,
+            rssi: -60,
+            forbidden: true,
+            forbidden_rssi: -90,
+            ..H3cRoaming::default()
+        };
+        assert_eq!(cfg.fe0c_value(), [0, 0, 0, 1, 0xff, 0xff, 0xff, 0xc4, 0, 0, 0, 1, 0xff, 0xff, 0xff, 0xa6]);
+    }
+
+    fn status_resp_with_roaming(roaming: Option<H3cRoaming>) -> CtrlMsg {
+        config_status_response(&ConfigStatusResp {
+            seq: 3,
+            ac_ip: Ipv4Addr::new(192, 168, 5, 1),
+            peer: SocketAddr::from(([192, 168, 5, 8], 5246)),
+            declared_radios: &[(0, 1), (1, 1)],
+            wlans: &[],
+            radios: [H3cRadioHeader::default(), H3cRadioHeader::default()],
+            fe28: None,
+            fe31: None,
+            led: None,
+            roaming,
+        })
+    }
+
+    #[test]
+    fn config_status_response_roaming_some() {
+        let cfg = H3cRoaming {
+            enabled: true,
+            rssi: -70,
+            forbidden: true,
+            forbidden_rssi: -85,
+            period: 600,
+            ft: true,
+        };
+        let resp = status_resp_with_roaming(Some(cfg));
+        let elem = |tag: u16| resp.elems.iter().find(|e| e.tag == tag).unwrap().data.clone();
+        assert_eq!(elem(0xfe0c), vec![0, 0, 0, 1, 0xff, 0xff, 0xff, 0xba, 0, 0, 0, 1, 0xff, 0xff, 0xff, 0xab]);
+        assert_eq!(elem(0xfe1a), 600u32.to_be_bytes().to_vec());
+        assert_eq!(elem(0xfe1b), vec![0, 0, 0, 1]);
+    }
+
+    #[test]
+    fn config_status_response_roaming_none_keeps_legacy_bytes() {
+        let resp = status_resp_with_roaming(None);
+        let elem = |tag: u16| resp.elems.iter().find(|e| e.tag == tag).unwrap().data.clone();
+        assert_eq!(elem(0xfe0c), vec![0, 0, 0, 0, 0xff, 0xff, 0xff, 0xb5, 0, 0, 0, 0, 0xff, 0xff, 0xff, 0xb0]);
+        assert_eq!(elem(0xfe1a), vec![0, 0, 0x04, 0xb0]);
+        assert_eq!(elem(0xfe1b), vec![0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn set_wlan_roaming_request_wire_format() {
+        let cfg = H3cRoaming {
+            enabled: false,
+            rssi: -65,
+            forbidden: false,
+            forbidden_rssi: -80,
+            period: 900,
+            ..H3cRoaming::default()
+        };
+        let msg = set_wlan_roaming_request(42, cfg);
+        assert_eq!(msg.hdr.msg_type, 29);
+        assert_eq!(msg.hdr.seq_num, 42);
+        assert_eq!(msg.elems.len(), 2);
+        assert_eq!(msg.elems[0].tag, 0xfe0c);
+        assert_eq!(msg.elems[1].tag, 0xfe1a);
+        assert_eq!(msg.elems[1].data, 900u32.to_be_bytes().to_vec());
+    }
+
+    #[test]
+    fn set_wlan_protocol_roaming_request_wire_format() {
+        let msg = set_wlan_protocol_roaming_request(7, true);
+        assert_eq!(msg.hdr.msg_type, 33);
+        assert_eq!(msg.elems.len(), 1);
+        assert_eq!(msg.elems[0].tag, 0xfe1b);
+        assert_eq!(msg.elems[0].data, vec![0, 0, 0, 1]);
+        assert_eq!(
+            set_wlan_protocol_roaming_request(8, false).elems[0].data,
+            vec![0, 0, 0, 0]
+        );
     }
 
     #[test]
