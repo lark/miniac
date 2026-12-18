@@ -350,7 +350,7 @@ impl DeviceCaps {
     /// - AC-only features ignore the AP side; AP-only features ignore the AC.
     pub fn effective(&self, feature: Feature) -> SupportLevel {
         let ap = self.level(feature);
-        let ac = AcCap::level(&self.vendor, feature);
+        let ac = AcCap::level(&self.vendor, &self.model, feature);
         match feature.scope() {
             FeatureScope::Ac => ac,
             FeatureScope::Ap => ap.unwrap_or(SupportLevel::ConfigOnly),
@@ -447,12 +447,19 @@ mod tests {
 
     #[test]
     fn wlan_selector_still_needs_an_ac_encoder() {
-        // Default-on enterprise AKM on a TP-Link AP: this AC has no encoder.
-        let c = DeviceCaps {
-            vendor: "tplink".into(),
-            ..caps(Feature::AkmEap, SupportLevel::Native)
-        };
-        assert_eq!(c.effective(Feature::AkmEap), SupportLevel::Unsupported);
+        // Default-on enterprise AKM on an AP whose AC encoder is missing or
+        // uncalibrated must stay unsupported.
+        for vendor in ["tplink", "h3c", "ruijie"] {
+            let c = DeviceCaps {
+                vendor: vendor.into(),
+                ..caps(Feature::AkmEap, SupportLevel::Native)
+            };
+            assert_eq!(
+                c.effective(Feature::AkmEap),
+                SupportLevel::Unsupported,
+                "{vendor}"
+            );
+        }
         // AP-local behaviour keeps the AP's native level.
         let c = DeviceCaps {
             vendor: "tplink".into(),

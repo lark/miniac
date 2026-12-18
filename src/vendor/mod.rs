@@ -8,4 +8,5 @@ pub mod mode;
 pub mod profile;
 pub mod ruijie;
 pub mod tplink;
+pub mod tplink_dms;
 pub mod vsp;

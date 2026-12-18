@@ -5,20 +5,21 @@ A CAPWAP Access Controller for multi-vendor access points, written in Rust.
 ## Status
 
 Early-stage but functional. The H3C AX60 and TP-Link TL-AP1300GI have been
-tested on real hardware through join, configuration and Run. Ruijie support is
-experimental.
+tested on real hardware through join, configuration and Run. Other listed
+models and vendors are experimental unless noted otherwise.
 
 ## Supported access points
 
 | Vendor | Model | Status |
 |---|---|---|
 | H3C | AX60 (SWBA1B0) | Tested on hardware |
-| TP-Link | TL-AP1300GI-PoE | Tested on hardware |
+| TP-Link | TL-AP1300GI-PoE (AC100) | Tested on hardware |
+| TP-Link | TL-7AP3602HI / TL-7AP5100HI / TL-7AP5102HI (dms) | Experimental |
 | Ruijie | RG-AP120-A | Experimental |
 | Ruijie | RG-AP1920 | Experimental |
 
-Other H3C, TP-Link and Ruijie AP models supporting FIT mode may work but have
-not been verified.
+Other models from these vendors supporting FIT mode may work but have not been
+verified.
 
 ## Features
 
@@ -362,7 +363,12 @@ Build, test and repository layout notes are in
   802.11k neighbor reports and 802.11v BSS transition requests are not sent by
   the AC.
 - The 802.1X authenticator and PKI are API-managed: the embedded UI does not
-  cover them, and the AC does not push per-SSID 802.1X/AAA settings to APs yet.
+  cover users or certificates. Per-SSID enterprise policies are modeled,
+  validated and resolved against the live authenticator. So far only the
+  TP-Link dms generation (TL-7AP…) accepts them: `tplink-dms` pushes the
+  `SEC_OPTION` enterprise form with the RADIUS endpoint. The AC100 generation
+  rejects the enterprise option and H3C FIT has no 802.1X mode, so the
+  capability gate keeps those APs out.
 - Plaintext HTTP is loopback-only; any off-loopback listener requires HTTPS and
   credentials. Sessions are invalidated by a restart.
 

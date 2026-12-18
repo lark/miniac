@@ -306,6 +306,10 @@ pub struct ConfigStatusResp<'a> {
     pub ap_user: &'a [u8],
     /// Global roaming policy's band-steering switch (private 58).
     pub band_steer: bool,
+    /// Whether the peer is a dms-generation WTP. Its private payload ids mean
+    /// something else than AC100's, so only the private records it shares with
+    /// AC100 are sent (see [`config_status_response`]).
+    pub dms: bool,
 }
 
 /// Configuration Status Response (6).
@@ -345,6 +349,11 @@ pub struct ConfigStatusResp<'a> {
 /// Element 40 (WTP Fallback) and the private payloads are length-checked too:
 /// `CWParseWTPFallback` 0x41c57c consumes a single byte and
 /// `CWCheckVendorElemLen` requires private 38 to be exactly 8 bytes.
+///
+/// The dms generation accepts the same base elements
+/// (`CWParseConfigureResponseMessage` 0xa64dc) but reads the private ids with
+/// different meanings, so [`ConfigStatusResp::dms`] selects
+/// [`dms_private_records`] and only AC100's private 5 is carried.
 pub fn config_status_response(inp: &ConfigStatusResp<'_>) -> CtrlMsg {
     let mut msg = CtrlMsg::new(MsgType::CONFIG_STATUS_RESP, inp.seq);
     msg = msg.add_element(BaseElem::CapwapTimers {
@@ -362,6 +371,9 @@ pub fn config_status_response(inp: &ConfigStatusResp<'_>) -> CtrlMsg {
         MsgElemType::AC_IPV4_LIST,
         inp.ac_ip.octets().to_vec(),
     ));
+    if inp.dms {
+        return dms_private_records(msg);
+    }
     // Private 38 carries AC100's non-zero reserved word; the private records
     // that follow carry AC100's own reserved words. The WTP's radio-record save
     // rejects the record until the AC has sent this preamble, so all of AC100's
@@ -392,6 +404,22 @@ pub fn config_status_response(inp: &ConfigStatusResp<'_>) -> CtrlMsg {
         )],
     ));
     msg
+}
+
+/// Private records of the dms generation's Configuration Status Response.
+///
+/// The dms save path (`CWSaveConfigureResponseMessage` 0xa6a8c) reads the same
+/// private ids with different meanings than AC100: 5 is `CLIENT_KEEP_ALIVE`, 38
+/// `SW_INFO`, 58 `TPS_INFO` (absent on the 5100/5102), 60 `OFFLINE_SELF_MNGR`
+/// and 61 `USR_PASSWORD`. Private 5 keeps a compatible 8-byte layout (the save
+/// path hands it to `CWManageIdleTimeout`), so it is the only record carried;
+/// the others are omitted instead of being reinterpreted, and band steering has
+/// no dms carrier at all.
+fn dms_private_records(msg: CtrlMsg) -> CtrlMsg {
+    msg.add_element(vendor_specific(vec![(
+        priv_id::AP_BASE_PARA,
+        AP_BASE_PARA_VALUE.to_vec(),
+    )]))
 }
 
 /// AC100's AC Descriptor in its Join Response (156 bytes),
@@ -503,7 +531,16 @@ pub mod wlan_sec {
 /// `consumed + 9` bytes); a mismatch makes the WTP reject the whole message.
 /// Returns `None` for a WLAN without a key, which must then be pushed by its Add
 /// WLAN element alone.
+///
+/// Enterprise (802.1X) is deliberately not encoded: AC firmware has a
+/// `wpa` security option (3) with a 135-byte block, but the verified
+/// TL-AP1300GI firmware parser only accepts option 1 and stores the WLAN record
+/// in a 36-byte structure. The capability gate keeps such a WLAN off this
+/// vendor until an AP that consumes option 3 is calibrated.
 pub fn wsrv_para(w: &config::WlanConfig) -> Option<Vec<u8>> {
+    if w.security.akm.is_enterprise() {
+        return None;
+    }
     let psk = w.security.psk.as_deref().filter(|p| !p.is_empty())?;
     let fields = crate::vendor::profile::VendorProfile::TpLink.security_fields(&w.security);
     let mut v = Vec::with_capacity(17 + psk.len());
@@ -526,13 +563,30 @@ pub fn wsrv_para(w: &config::WlanConfig) -> Option<Vec<u8>> {
 /// for "no limit", which this product cannot express, so 0 maps to the ceiling.
 const MAX_CLIENTS: u16 = 100;
 
+/// Per-SSID client ceiling of the dms generation: the private-9 `max users`
+/// field is a u16 and the TL-7AP5100HI/5102HI radios admit 256 stations each.
+/// The per-model ceiling (63 on the TL-7AP3602HI) is narrowed by the
+/// `max_clients` limit of the product's `security_caps.txt` row, which the web
+/// layer clamps with.
+const MAX_CLIENTS_DMS: u16 = 256;
+
 /// Wire value of the private-9 `max users` field (u16), clamped to the range
 /// the WTP accepts.
-fn client_limit(client_count: u32) -> u16 {
+pub(crate) fn client_limit(client_count: u32) -> u16 {
     if client_count == 0 {
         MAX_CLIENTS
     } else {
         client_count.clamp(1, u32::from(MAX_CLIENTS)) as u16
+    }
+}
+
+/// [`client_limit`] for the dms generation, whose radios accept up to 256
+/// stations; 0 ("no limit") maps to that ceiling like the AC100 path.
+pub(crate) fn client_limit_dms(client_count: u32) -> u16 {
+    if client_count == 0 {
+        MAX_CLIENTS_DMS
+    } else {
+        client_count.clamp(1, u32::from(MAX_CLIENTS_DMS)) as u16
     }
 }
 
@@ -1366,6 +1420,7 @@ mod tests {
             ac_ip: Ipv4Addr::new(192, 168, 5, 253),
             ap_user: &[0x22; 4],
             band_steer: true,
+            dms: false,
         };
         let msg = config_status_response(&inp);
         assert_eq!(msg.hdr.msg_type, MsgType::CONFIG_STATUS_RESP);
@@ -1472,6 +1527,30 @@ mod tests {
         assert_eq!(client_limit(1), 1);
         assert_eq!(client_limit(32), 32);
         assert_eq!(client_limit(200), 100);
+    }
+
+    #[test]
+    fn wsrv_para_enterprise_is_not_encoded() {
+        // The verified AP parser accepts security option 1 only; never emit a
+        // PSK block for an enterprise WLAN (fail closed).
+        let w = config::WlanConfig {
+            security: config::SecurityPolicy {
+                akm: config::Akm::Dot1x,
+                cipher: config::Cipher::Ccmp,
+                psk: None,
+                pmf: config::Pmf::Disabled,
+                radius: Some(config::RadiusPolicy {
+                    source: config::RadiusSource::Builtin,
+                    auth_server: "192.168.5.1".into(),
+                    auth_port: 1812,
+                    acct_server: String::new(),
+                    acct_port: 0,
+                    secret: Some("s3cret".into()),
+                }),
+            },
+            ..config::WlanConfig::default()
+        };
+        assert_eq!(wsrv_para(&w), None);
     }
 
     #[test]
@@ -1686,6 +1765,7 @@ mod tests {
             ac_ip: Ipv4Addr::new(192, 168, 5, 253),
             ap_user: &[],
             band_steer: false,
+            dms: false,
         };
         let msg = config_status_response(&inp);
         let tags: Vec<u16> = msg.elems.iter().map(|e| e.tag).collect();
@@ -1703,6 +1783,37 @@ mod tests {
                 MsgElemType::VENDOR_SPECIFIC_PAYLOAD, // private 58
             ]
         );
+    }
+
+    #[test]
+    fn dms_config_status_response_keeps_only_private_5() {
+        // The dms generation reads 38/58/60/61 with AC100-unrelated meanings,
+        // so only the shared private 5 record rides after the base elements.
+        let inp = ConfigStatusResp {
+            seq: 2,
+            timers: (20, 20),
+            ac_ip: Ipv4Addr::new(192, 168, 5, 253),
+            ap_user: &[0x22; 128],
+            band_steer: true,
+            dms: true,
+        };
+        let msg = config_status_response(&inp);
+        let tags: Vec<u16> = msg.elems.iter().map(|e| e.tag).collect();
+        assert_eq!(
+            tags,
+            vec![
+                MsgElemType::CAPWAP_TIMERS,
+                MsgElemType::DECRYPT_ERR_REPORT_PERIOD,
+                MsgElemType::IDLE_TIMEOUT,
+                MsgElemType::WTP_FALLBACK,
+                MsgElemType::AC_IPV4_LIST,
+                MsgElemType::VENDOR_SPECIFIC_PAYLOAD, // private 5
+            ]
+        );
+        let (vendor_id, rsv, tlvs) = vsp::split_value(&msg.elems[5].data).unwrap();
+        assert_eq!(vendor_id, VENDOR_ID);
+        assert_eq!(rsv, 0);
+        assert_eq!(tlvs, vec![(5u16, AP_BASE_PARA_VALUE.to_vec())]);
     }
 
     #[test]

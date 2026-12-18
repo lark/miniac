@@ -14,16 +14,26 @@ pub struct AcCap;
 impl AcCap {
     /// Whether this AC can push (or, for `Native`, need not push) a feature.
     ///
-    /// `vendor` is part of the signature because the wire path differs per
-    /// vendor: H3C uses mtype 29/33, TP-Link uses smart-roam, and Ruijie has no
-    /// AC push path for 11k/v/r. An AP-side `Native` (default-on) overrides
-    /// this table only for AP-local behaviour; WLAN selectors still need an AC
-    /// encoder (see `Feature::needs_wlan_encoder`).
-    pub fn level(vendor: &str, feature: Feature) -> SupportLevel {
+    /// `vendor` is the device vendor as stored (`tp-link`, `h3c`, …): the wire
+    /// path differs per vendor (H3C uses mtype 29/33, TP-Link uses smart-roam,
+    /// Ruijie has no AC push path for 11k/v/r). `model` discriminates
+    /// generations that share a vendor but differ on the wire, such as
+    /// TP-Link's AC100 and dms (TL-7AP…) firmware. An AP-side `Native`
+    /// (default-on) overrides this table only for AP-local behaviour; WLAN
+    /// selectors still need an AC encoder (see `Feature::needs_wlan_encoder`).
+    pub fn level(vendor: &str, model: &str, feature: Feature) -> SupportLevel {
         use Feature::*;
-        let h3c = vendor.eq_ignore_ascii_case("h3c");
-        let tplink = vendor.eq_ignore_ascii_case("tplink");
-        let ruijie = vendor.eq_ignore_ascii_case("ruijie");
+        // Device rows store the display name ("tp-link"); normalize so the
+        // vendor families match regardless of punctuation.
+        let vendor: String = vendor
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .flat_map(|c| c.to_lowercase())
+            .collect();
+        let h3c = vendor == "h3c";
+        let tplink = vendor == "tplink";
+        let ruijie = vendor == "ruijie";
+        let tplink_dms = tplink && crate::vendor::tplink_dms::is_dms_generation(model);
         match feature {
             // H3C AX60/M60: 11r rides the mtype 29/33 fe0c/fe1a/fe1b chain.
             // 11k/11v and FT-EAP have no FIT configuration surface, and
@@ -51,10 +61,13 @@ impl AcCap {
                 SupportLevel::AcAssisted
             }
 
-            // Enterprise AKM has no encoder yet: H3C FIT has no 802.1X mode,
-            // TP-Link private 9 carries PSK only, and the Ruijie RSN IE builder
-            // emits PSK/SAE suites. Keep the gap explicit so an AP-side
-            // `akm.eap native` row cannot leak into an enterprise plan.
+            // Enterprise AKM: the dms generation (TL-7AP…) parses the
+            // SEC_OPTION enterprise form and applies the RADIUS endpoint, so
+            // the AC can assist it. The AC100 generation and the other
+            // calibrated vendors still fail closed: the AP1300GI parser
+            // accepts security option 1 (PSK) only, and H3C/Ruijie have no
+            // 802.1X push path.
+            AkmEap if tplink_dms => SupportLevel::AcAssisted,
             AkmEap | AkmEapSha256 | AkmEapSuiteB if h3c || tplink || ruijie => {
                 SupportLevel::Unsupported
             }
@@ -63,15 +76,8 @@ impl AcCap {
             // is enabled through the 11r switch above, and TP-Link's WPA3
             // configuration supplies FT-SAE. FT-EAP and the SHA-256/Suite-B
             // variants still need key management this AC does not send.
-            AkmFtPsk
-            | AkmFtPskSha256
-            | AkmFtEap
-            | AkmFtEapSha256
-            | AkmFtEapSha384
-            | AkmFtSae
-            | AkmPskSha256
-            | AkmEapSha256
-            | AkmEapSuiteB => SupportLevel::Unsupported,
+            AkmFtPsk | AkmFtPskSha256 | AkmFtEap | AkmFtEapSha256 | AkmFtEapSha384 | AkmFtSae
+            | AkmPskSha256 | AkmEapSha256 | AkmEapSuiteB => SupportLevel::Unsupported,
 
             // Ruijie: 0x13EB is a per-STA RIPT PMK/state sync, not a WLAN
             // configuration channel; dot11r has no AC push path. 11v needs the
@@ -121,71 +127,90 @@ mod tests {
     #[test]
     fn ac_side_capabilities_and_gaps() {
         assert_eq!(
-            AcCap::level("tplink", Feature::RrmNeighborReport),
+            AcCap::level("tplink", "", Feature::RrmNeighborReport),
             SupportLevel::AcAssisted
         );
         assert_eq!(
-            AcCap::level("tplink", Feature::BtmApLocal),
+            AcCap::level("tplink", "", Feature::BtmApLocal),
             SupportLevel::AcAssisted
         );
         assert_eq!(
-            AcCap::level("h3c", Feature::FtPsk),
+            AcCap::level("h3c", "", Feature::FtPsk),
             SupportLevel::AcAssisted
         );
         assert_eq!(
-            AcCap::level("h3c", Feature::FtMdid),
+            AcCap::level("h3c", "", Feature::FtMdid),
             SupportLevel::Unsupported
         );
         assert_eq!(
-            AcCap::level("tplink", Feature::FtEap),
+            AcCap::level("tplink", "", Feature::FtEap),
             SupportLevel::Unsupported
         );
         assert_eq!(
-            AcCap::level("tplink", Feature::AkmFtEap),
+            AcCap::level("tplink", "", Feature::AkmFtEap),
             SupportLevel::Unsupported
         );
         assert_eq!(
-            AcCap::level("tplink", Feature::FtSae),
+            AcCap::level("tplink", "", Feature::FtSae),
             SupportLevel::AcAssisted
         );
         assert_eq!(
-            AcCap::level("ruijie", Feature::AkmFtSae),
+            AcCap::level("ruijie", "", Feature::AkmFtSae),
             SupportLevel::Unsupported
         );
         assert_eq!(
-            AcCap::level("tplink", Feature::PmkAcRelay),
+            AcCap::level("tplink", "", Feature::PmkAcRelay),
             SupportLevel::Unsupported
         );
         assert_eq!(
-            AcCap::level("ruijie", Feature::FtPsk),
+            AcCap::level("ruijie", "", Feature::FtPsk),
             SupportLevel::Unsupported
         );
         assert_eq!(
-            AcCap::level("h3c", Feature::FtEap),
+            AcCap::level("h3c", "", Feature::FtEap),
             SupportLevel::Unsupported
         );
         assert_eq!(
-            AcCap::level("h3c", Feature::SteerRssiKick),
+            AcCap::level("h3c", "", Feature::SteerRssiKick),
             SupportLevel::AcAssisted
         );
         assert_eq!(
-            AcCap::level("tplink", Feature::SteerRssiKick),
+            AcCap::level("tplink", "", Feature::SteerRssiKick),
             SupportLevel::AcAssisted
         );
         assert_eq!(
-            AcCap::level("h3c", Feature::SteerBandSteer),
+            AcCap::level("h3c", "", Feature::SteerBandSteer),
             SupportLevel::AcAssisted
         );
         assert_eq!(
-            AcCap::level("h3c", Feature::AkmEap),
+            AcCap::level("h3c", "", Feature::AkmEap),
             SupportLevel::Unsupported
         );
         assert_eq!(
-            AcCap::level("tplink", Feature::AkmEap),
+            AcCap::level("tplink", "", Feature::AkmEap),
             SupportLevel::Unsupported
         );
         assert_eq!(
-            AcCap::level("ruijie", Feature::AkmEap),
+            AcCap::level("ruijie", "", Feature::AkmEap),
+            SupportLevel::Unsupported
+        );
+    }
+
+    #[test]
+    fn tplink_dms_generation_carries_enterprise() {
+        // Device rows store the display name, so normalization matters.
+        assert_eq!(
+            AcCap::level("tp-link", "TL-7AP3602HI-PoE", Feature::AkmEap),
+            SupportLevel::AcAssisted
+        );
+        // The AC100 generation keeps failing closed.
+        assert_eq!(
+            AcCap::level("tp-link", "TL-AP1300GI-PoE", Feature::AkmEap),
+            SupportLevel::Unsupported
+        );
+        // SHA-256 / Suite-B enterprise suites have no calibrated selector.
+        assert_eq!(
+            AcCap::level("tp-link", "TL-7AP3602HI-PoE", Feature::AkmEapSha256),
             SupportLevel::Unsupported
         );
     }

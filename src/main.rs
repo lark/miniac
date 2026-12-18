@@ -1481,6 +1481,14 @@ async fn handle_session(
                                 // interval stays below miniac's 30s Run-state
                                 // inbound deadline (see the builder's doc).
                                 vendor::profile::VendorProfile::TpLink => {
+                                    // The dms generation reads the private ids
+                                    // with different meanings, so only the
+                                    // records it shares with AC100 are sent;
+                                    // see the builder.
+                                    let model = devices
+                                        .get(mac)?
+                                        .and_then(|d| d.model)
+                                        .unwrap_or_default();
                                     vendor::tplink::config_status_response(
                                         &vendor::tplink::ConfigStatusResp {
                                             seq,
@@ -1488,6 +1496,7 @@ async fn handle_session(
                                             ac_ip,
                                             ap_user: &[],
                                             band_steer: roaming_policy.get().band_steer,
+                                            dms: vendor::tplink_dms::is_dms_generation(&model),
                                         },
                                     )
                                 }
@@ -1648,11 +1657,39 @@ async fn handle_session(
                                         ctx.push_msg(msg.encode_for(frame(profile)));
                                     }
                                 }
+                                // The dms generation (TL-7AP…) keeps the private
+                                // WLAN update message but parses a 19-byte Add
+                                // WLAN prefix and carries 802.1X in the vendor
+                                // security option; the AC100 generation uses
+                                // the 17-byte prefix and has no enterprise block.
+                                let model = devices
+                                    .get(mac)?
+                                    .and_then(|d| d.model)
+                                    .unwrap_or_default();
+                                let dms = vendor::tplink_dms::is_dms_generation(&model);
                                 for w in &wlans {
-                                    let req = vendor::tplink::wlan_config_update_request(
-                                        ctx.next_seq(),
-                                        w,
-                                    );
+                                    let req = if dms {
+                                        match vendor::tplink_dms::wlan_config_update_request(
+                                            ctx.next_seq(),
+                                            w,
+                                        ) {
+                                            Some(req) => req,
+                                            None => {
+                                                warn!(
+                                                    "[!] {}: SSID '{}' not pushed; its security \
+                                                     policy cannot be encoded for this generation",
+                                                    peer,
+                                                    String::from_utf8_lossy(&w.ssid)
+                                                );
+                                                continue;
+                                            }
+                                        }
+                                    } else {
+                                        vendor::tplink::wlan_config_update_request(
+                                            ctx.next_seq(),
+                                            w,
+                                        )
+                                    };
                                     ctx.burst_msg(req.encode_for(frame(profile)));
                                 }
                                 // Smart-roam (11k/11v/11r + RSSI/rate kick) is a
@@ -1661,10 +1698,6 @@ async fn handle_session(
                                 // AP1300GI uses top-level element 87. The 7AP
                                 // parser expands the same 36-byte payload into its
                                 // 0x128 steer model.
-                                let model = devices
-                                    .get(mac)?
-                                    .and_then(|d| d.model)
-                                    .unwrap_or_default();
                                 if model.is_empty() {
                                     warn!(
                                         "[!] {}: model unknown; falling back to element 87 for smart-roam",
@@ -1676,7 +1709,7 @@ async fn handle_session(
                                 // restores its own smart-roam defaults.
                                 let roam =
                                     vendor::tplink::SmartRoam::from_policy(&roaming_policy.get());
-                                let req = if model.to_ascii_uppercase().contains("7AP") {
+                                let req = if vendor::tplink_dms::is_dms_generation(&model) {
                                     vendor::tplink::smart_roam_vendor_payload_request(
                                         ctx.next_seq(),
                                         &roam,
@@ -2732,7 +2765,7 @@ async fn handle_session(
                                     .unwrap_or_default();
                                 let roam = vendor::tplink::SmartRoam::from_policy(&policy);
                                 let (req, tag) =
-                                    if model.to_ascii_uppercase().contains("7AP") {
+                                    if vendor::tplink_dms::is_dms_generation(&model) {
                                         (
                                             vendor::tplink::smart_roam_vendor_payload_request(
                                                 ctx.next_seq(),

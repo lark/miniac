@@ -112,7 +112,7 @@ pub struct FeatureStatus {
 /// Explain a feature's effective FIT-mode level using the AP and AC layers.
 pub fn explain(caps: &DeviceCaps, feature: Feature) -> FeatureStatus {
     let ap = caps.level(feature);
-    let ac = AcCap::level(&caps.vendor, feature);
+    let ac = AcCap::level(&caps.vendor, &caps.model, feature);
     let effective = caps.effective(feature);
     let reason = if effective.satisfied() {
         None

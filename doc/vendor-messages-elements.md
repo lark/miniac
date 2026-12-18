@@ -11,9 +11,7 @@ Both are given as either decimal or `0x…` hex.
 
 Source column:
 
-- `wire` — confirmed from live captures (real AC100 sessions in
-  `/home/lark/tmp/miniac-tplink/ac100-full2.pcap`, `ac100-station.pcap`; miniac side from the
-  `-D` dump).
+- `wire` — confirmed from lab captures of the vendor's AC and WTP sessions.
 - `code` — derived from AC/WTP firmware disassembly or from the miniac implementation, not yet
   observed on the wire.
 
@@ -89,14 +87,68 @@ under different `rsv` values. Observed values (`wire`):
  4  max users          (u16)
  6  network type        (AC100 sends 1)
  7  client isolation
- 8  security option     (1 = PSK; any other value is rejected by the WTP, so an
-                         open WLAN must omit the element instead)
+ 8  security option     (1 = PSK; the AC100-generation WTP rejects other values,
+                         so an open WLAN omits the element. The dms generation
+                         adds 2 = enterprise and 4 = new PSK, see 2.2.1)
  9  auth type           ┐
 10  cipher              │ security option PSK
 11  rekey period  (u32) │
 15  key length    (u16) │
 17  PSK                 ┘
 ```
+
+The AC firmware also assembles two other security options
+(`cw_priv_wsrv_para_new_assemble`, uac 0xe20c0): option 2 is WEP, and option 3
+(`wpa`, 802.1X) appends a 135-byte block of four `[flag u8][32B value]` records
+after the auth/cipher bytes. The verified TL-AP1300GI firmware (V2.0 1.0.6)
+parser at 0x44ecd0 reads the 9-byte header into a 36-byte WLAN record and
+accepts option 1 only, so miniac does not emit an option-3 block to that
+generation.
+
+### 2.2.1 dms generation (TL-7AP3602HI V3.x, TL-7AP5100HI, TL-7AP5102HI) (`code`)
+
+The dms firmware keeps message type `0x0033DD01` and the 9-byte header, but its
+`SEC_OPTION` payload (vendor payload type 9, parse handler 0x000ef924 on the
+3602 / 0x000de4c0 on the 5100-5102, data size 0x000ef62c / 0x000de190) adds an
+enterprise form: security option 2 followed by the RADIUS endpoint. This is a
+different encoding from the `wpa` option 3 that the TL-R5408PB-AC `uac`
+assembles for its own generation, so the two are not interchangeable. Type 99
+(`NEW_SEC_OPTION`, 0x000efb94 on the 3602 / 0x000de720 on the 5100-5102)
+carries IPv6 endpoints and three address/port triples; miniac emits it but no
+wire capture exists yet.
+
+| sec option | layout after the 9-byte header |
+| --- | --- |
+| 0 open | element omitted entirely |
+| 1 PSK | `auth u8, cipher u8, rekey u32, key length u16, PSK` |
+| 2 enterprise (type 9) | `auth u8, cipher u8, rekey u32, server IPv4 (4B), auth port u16, secret length u16, secret` |
+| 4 PSK (new) | same as option 1 (the WTP's key offset is unchanged); `CWManageAddWlan` stores it as security mode 3, i.e. WPA2-PSK/WPA3-SAE mixed. Neither generation has a SAE-only mode, so `Akm::Sae` is not encodable and is dropped |
+| 2 enterprise (type 99) | `auth u8, cipher u8, rekey u32`, then three `[family u8][address]` endpoints (`1` = IPv4/4B, `2` = IPv6/16B), then auth port u16, accounting port u16, reserved port u16, secret length u16, secret |
+
+`tplink-dms` emits type 9 for PSK and IPv4 enterprise WLANs, and type 99 only
+when the RADIUS endpoint is IPv6 (type 9 has no IPv6 field). No dms security
+payload carries 802.11w: a PMF-required policy (and `FtDot1x`, which needs an
+AC-side PMK relay) is dropped rather than pushed with weaker security. The
+private-9 `max users` field is a u16 and the 5100/5102 radios admit 256 stations,
+so `tplink-dms` clamps to 256 (the AC100 path keeps 100).
+
+The dms WTP also parses a different Add WLAN (1024) value from the AC100
+generation: `CWParseAddWlanValue` (0x0010a640 on the 3602, 0x000ee864 on the
+5100/5102) consumes a 19-byte prefix (radio, WLAN, capability u16, key
+index/status u16, key length u16, group TSC u32, reserved u16, then the QoS,
+auth, MAC-mode, tunnel and broadcast bytes) before the SSID, where AC100 sends
+17. `tplink-dms` emits this form; `tplink` keeps the AC100 form.
+
+The Configuration Status Response (message type 6) keeps the same base elements
+on both generations (`CWParseConfigureResponseMessage` 0xa64dc accepts 2, 3, 12,
+16, 23, 32, 37, 40), but the save path
+(`CWSaveConfigureResponseMessage` 0xa6a8c) reads the private ids with different
+meanings than AC100: 5 = `CLIENT_KEEP_ALIVE`, 38 = `SW_INFO`, 58 = `TPS_INFO`
+(absent on the 5100/5102), 60 = `OFFLINE_SELF_MNGR`, 61 = `USR_PASSWORD`. Only
+private 5 is shared in both meaning and length (the save path hands its 8-byte
+value to `CWManageIdleTimeout`), so `tplink::config_status_response` sends just
+that record when the peer is a dms WTP; the AC100-only records are omitted
+instead of being reinterpreted.
 
 ### 2.3 TP-Link top-level tags outside element 37
 
@@ -117,6 +169,9 @@ under different `rsv` values. Observed values (`wire`):
 `0x0411`/`0x0416`. The `0x0033DD01` family is described in 2.5.
 
 ### 2.4 Add WLAN (1024) value layout (`code`)
+
+AC100 generation (TL-AP1300GI); the dms generation consumes a 19-byte prefix instead, see
+2.2.1.
 
 ```
  0  radio id
