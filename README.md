@@ -312,7 +312,9 @@ The UI is served from `/`; the REST API lives under `/api`:
 - Public share links: `GET /api/share/{token}`, `POST /api/share/{token}/unlock`,
   `GET /api/share/{token}/bundle`, `GET /api/share/{token}/ca`
 
-The 802.1X endpoints are API-only for now; the embedded UI does not manage them.
+The authenticator configuration, user and PKI endpoints are API-only; the SSID
+editor can choose an 802.1X akm and its RADIUS source, but does not manage
+users or certificates.
 
 The web UI supports cookie-based authentication. Set both `auth_user` and
 `auth_password` under `[web]`; this is mandatory when `https_addr` is not
@@ -362,8 +364,9 @@ Build, test and repository layout notes are in
   only; Ruijie and RFC WTPs keep the policy without a wire path); standard
   802.11k neighbor reports and 802.11v BSS transition requests are not sent by
   the AC.
-- The 802.1X authenticator and PKI are API-managed: the embedded UI does not
-  cover users or certificates. Per-SSID enterprise policies are modeled,
+- The 802.1X authenticator, user management and PKI are API-managed: the
+  embedded UI can choose an 802.1X akm and its RADIUS source, but does not
+  manage users or certificates. Per-SSID enterprise policies are modeled,
   validated and resolved against the live authenticator. So far only the
   TP-Link dms generation (TL-7AP…) accepts them: `tplink-dms` pushes the
   `SEC_OPTION` enterprise form with the RADIUS endpoint. The AC100 generation

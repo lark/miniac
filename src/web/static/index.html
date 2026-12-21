@@ -469,6 +469,8 @@ const I18N={
   'field.maxClients':'最大客户端数','ssid.maxClientsHint':'0 表示不限；可设 {min}–{max}（受 {src} 限制）','ssid.maxClientsHintFinite':'可设 {min}–{max}；0（不限）将按上限 {max} 下发（受 {srcMin} 限制）','ssid.maxClientsUnknown':'0 表示不限；上限以 AP 实际能力为准','ssid.unlimited':'不限',
   'field.enable':'启用此网络','field.enableChk':'启用',
   'ssid.modalHint':'非「不加密」需 8~63 字符；密钥管理与加密算法为两个独立维度',
+  'ssid.cipherLocked':'802.1X 固定使用 AES/CCMP（企业级）',
+  'ssid.cipherWpa3':'WPA3 固定使用 AES/CCMP',
   'wtab.ssidrf':'SSID 与射频','wtab.vlan':'VLAN','wtab.roam':'漫游','card.vlan':'VLAN 定义（仅无线）',
   'roam.policyTitle':'漫游策略（全局）','roam.tier':'体验档位','roam.mode':'部署模式',
   'roam.tierT0':'T0 基础连通','roam.tierT1':'T1 快速响应（推荐）','roam.tierT2':'T2 无感漫游（FT-PSK）',
@@ -510,7 +512,11 @@ const I18N={
   'empty.vlans':'尚未定义 VLAN，添加后即可在 SSID 编辑中选择。','tip.showPsk':'显示密码','tip.hidePsk':'隐藏密码',
   'err.ssidEmpty':'名称不能为空','toast.ssidSaved':'SSID 已保存，待提交同步','toast.ssidWarn':' · 兼容性提示：{msg}',
   'toast.recommendFail':'无法推荐：{msg}','rec.insufficient':'设备能力不足','rec.note':'推荐：{akm} / {cipher}','rec.legacy':'另建 legacy 独立 SSID：{akm} / {cipher}','toast.recommendErr':'推荐失败：{msg}',
-  'akm.open':'不加密','akm.psk':'WPA2-PSK','akm.psksae':'WPA2/WPA3 混合','akm.sae':'WPA3-SAE',
+  'akm.open':'不加密','akm.psk':'WPA2-PSK','akm.psksae':'WPA2/WPA3 混合','akm.sae':'WPA3-SAE','akm.dot1x':'802.1X（WPA-Enterprise）',
+  'radius.source':'RADIUS 来源','radius.builtin':'内置（AC 自身）','radius.external':'外部服务器',
+  'radius.authServer':'认证服务器','radius.authPort':'认证端口','radius.acctServer':'计费服务器','radius.acctPort':'计费端口','radius.secret':'共享密钥',
+  'radius.builtinHint':'由 AC 内置 802.1X 服务提供：自动使用当前 AC 地址、监听端口与共享密钥。',
+  'radius.externalHint':'外部 RADIUS 地址与共享密钥；密钥留空表示保持原值。',
   'cipher.tkip':'TKIP','cipher.ccmp':'AES','cipher.both':'TKIP+AES',
   'pmf.disabled':'关闭','pmf.capable':'可选','pmf.required':'强制',
   'pbar.updatedLabel':'更新于','pbar.autorefresh':'自动刷新','pbar.off':'关','pbar.refresh':'刷新',
@@ -580,6 +586,8 @@ const I18N={
   'field.maxClients':'Max Clients','ssid.maxClientsHint':'0 means no limit; allowed {min}–{max} (limited by {src})','ssid.maxClientsHintFinite':'Allowed {min}–{max}; 0 (no limit) is pushed as the ceiling {max} (limited by {srcMin})','ssid.maxClientsUnknown':'0 means no limit; the ceiling follows AP capability','ssid.unlimited':'Unlimited',
   'field.enable':'Enable Network','field.enableChk':'Enable',
   'ssid.modalHint':'Anything but “Open” needs 8–63 characters; key management and cipher are two independent dimensions',
+  'ssid.cipherLocked':'Enterprise 802.1X is fixed to AES/CCMP',
+  'ssid.cipherWpa3':'WPA3 is fixed to AES/CCMP',
   'wtab.ssidrf':'SSIDs & Radios','wtab.vlan':'VLAN','wtab.roam':'Roaming','card.vlan':'VLAN Definitions (WLAN only)',
   'roam.policyTitle':'Roaming Policy (Global)','roam.tier':'Experience tier','roam.mode':'Deployment mode',
   'roam.tierT0':'T0 Basic connectivity','roam.tierT1':'T1 Responsive (recommended)','roam.tierT2':'T2 Seamless (FT-PSK)',
@@ -621,7 +629,11 @@ const I18N={
   'empty.vlans':'No VLANs defined yet; add one to select it when editing an SSID.','tip.showPsk':'Show password','tip.hidePsk':'Hide password',
   'err.ssidEmpty':'Name cannot be empty','toast.ssidSaved':'SSID saved, pending commit','toast.ssidWarn':' · Compatibility: {msg}',
   'toast.recommendFail':'Cannot recommend: {msg}','rec.insufficient':'insufficient device capability','rec.note':'Recommended: {akm} / {cipher}','rec.legacy':'Also create a legacy SSID: {akm} / {cipher}','toast.recommendErr':'Recommend failed: {msg}',
-  'akm.open':'Open','akm.psk':'WPA2-PSK','akm.psksae':'WPA2/WPA3 Mixed','akm.sae':'WPA3-SAE',
+  'akm.open':'Open','akm.psk':'WPA2-PSK','akm.psksae':'WPA2/WPA3 Mixed','akm.sae':'WPA3-SAE','akm.dot1x':'802.1X (WPA-Enterprise)',
+  'radius.source':'RADIUS source','radius.builtin':'Built-in (this AC)','radius.external':'External server',
+  'radius.authServer':'Authentication server','radius.authPort':'Authentication port','radius.acctServer':'Accounting server','radius.acctPort':'Accounting port','radius.secret':'Shared secret',
+  'radius.builtinHint':'Served by the AC built-in 802.1X service: the current AC address, listen port and shared secret are applied automatically.',
+  'radius.externalHint':'External RADIUS address and shared secret; leave the secret blank to keep the stored value.',
   'cipher.tkip':'TKIP','cipher.ccmp':'AES','cipher.both':'TKIP+AES',
   'pmf.disabled':'Off','pmf.capable':'Capable','pmf.required':'Required',
   'pbar.updatedLabel':'Updated','pbar.autorefresh':'Auto refresh','pbar.off':'Off','pbar.refresh':'Refresh',
@@ -1120,13 +1132,21 @@ function vlanOptions(cur){
 }
 /* Security is two orthogonal dimensions (key management vs. cipher) plus PMF;
    label each part on its own and join for compact display. */
-const AKMK={open:'akm.open',psk:'akm.psk','psk-sae':'akm.psksae',sae:'akm.sae'};
+const AKMK={open:'akm.open',psk:'akm.psk','psk-sae':'akm.psksae',sae:'akm.sae',dot1x:'akm.dot1x'};
 const CIPHERK={tkip:'cipher.tkip',ccmp:'cipher.ccmp','tkip+ccmp':'cipher.both'};
+// WPA3 forbids TKIP: SAE and enterprise are AES/CCMP only.
+const CIPHER_AES={ccmp:'cipher.ccmp'};
 const PMFK={disabled:'pmf.disabled',capable:'pmf.capable',required:'pmf.required'};
+// Robust networks require 802.11w: enterprise and mixed WPA2/WPA3 drop "off",
+// and SAE-only requires protection rather than merely allowing it.
+const PMF_RSN={capable:'pmf.capable',required:'pmf.required'};
+const PMF_SAE={required:'pmf.required'};
 const lbl=(map,v)=>(v!=null&&map[v])?t(map[v]):(v||'—');
 function secLabel(s){
   s=s||{};
-  let tt=lbl(AKMK,s.akm)+' / '+lbl(CIPHERK,s.cipher);
+  // An open network has no cipher to report.
+  let tt=lbl(AKMK,s.akm);
+  if(s.akm!=='open')tt+=' / '+lbl(CIPHERK,s.cipher);
   if(s.pmf&&s.pmf!=='disabled')tt+=' · PMF '+lbl(PMFK,s.pmf);
   return tt;
 }
@@ -1422,6 +1442,58 @@ function editDevice(mac){
 }
 
 /* ---------- SSID modal (global SSID template) ---------- */
+const RSRCK={builtin:'radius.builtin',external:'radius.external'};
+function syncWlanSecurity(){
+  const akm=$('d-akm'), box=$('d-radius'); if(!akm||!box)return;
+  const v=akm.value;
+  const ent=v==='dot1x';
+  const open=v==='open';
+  const sae=v==='sae';
+  const mixed=v==='psk-sae';
+  // A passphrase only exists outside "open" and enterprise.
+  const pskNeeded=!ent&&!open;
+  box.style.display=ent?'':'none';
+  const psk=$('d-psk-row'); if(psk)psk.style.display=pskNeeded?'':'none';
+  const pskHint=$('d-psk-hint'); if(pskHint)pskHint.style.display=pskNeeded?'':'none';
+  // An open network has no cipher, no PMF and no group key to rotate.
+  const cipherRow=$('d-cipher-row'); if(cipherRow)cipherRow.style.display=open?'none':'';
+  // WPA3 forbids TKIP; enterprise and SAE are AES/CCMP only, so the selector
+  // is read-only instead of offering a choice the encoder would override.
+  const aesOnly=ent||sae||mixed;
+  const cipher=$('d-cipher');
+  if(cipher){
+    const cur=cipher.value;
+    cipher.innerHTML=optHtml(aesOnly?CIPHER_AES:CIPHERK,cur);
+    cipher.disabled=aesOnly;
+    if(aesOnly)cipher.value='ccmp';
+  }
+  const cipherHint=$('d-cipher-hint');
+  if(cipherHint){
+    cipherHint.style.display=aesOnly?'':'none';
+    cipherHint.textContent=t(ent?'ssid.cipherLocked':'ssid.cipherWpa3');
+  }
+  // Robust management frames exist only in an RSN, and WPA3 requires 802.11w.
+  const pmfRow=$('d-pmf-row'); if(pmfRow)pmfRow.style.display=open?'none':'';
+  const pmf=$('d-pmf');
+  if(pmf&&!open){
+    const cur=pmf.value;
+    const map=sae?PMF_SAE:(ent||mixed?PMF_RSN:PMFK);
+    pmf.innerHTML=optHtml(map,cur);
+    if(map[cur]===undefined)pmf.value=Object.keys(map)[0];
+  }
+  const rekeyRow=$('d-rekey-row'); if(rekeyRow)rekeyRow.style.display=open?'none':'';
+  const builtin=$('d-rsrc').value==='builtin';
+  const ext=$('d-radius-ext'); if(ext)ext.style.display=builtin?'none':'';
+  const hint=$('d-radius-hint'); if(hint)hint.textContent=t(builtin?'radius.builtinHint':'radius.externalHint');
+  syncRadiusAcct();
+}
+/* An accounting port is meaningless without an accounting server. */
+function syncRadiusAcct(){
+  const srv=$('d-racct'), port=$('d-racctp'); if(!srv||!port)return;
+  const off=!srv.value.trim();
+  port.disabled=off;
+  if(off)port.value=0;
+}
 function openSsidModal(wlanId,opt={}){
   const w=gWlans().find(x=>x.wlan_id===wlanId)||
     {ssid:opt.ssid||'',security:{akm:opt.akm||'psk-sae',cipher:opt.cipher||'ccmp',pmf:opt.pmf||'disabled',psk:''},
@@ -1434,14 +1506,27 @@ function openSsidModal(wlanId,opt={}){
     t('modal.ssidSub',{band:bandLabel(bandOfRid(wBandSel))}),
     `${note}
      <div class="field"><label>${t('field.ssidName')}</label><input id="d-ssid" value="${esc(w.ssid)}" style="width:100%"></div>
-     <div class="field"><label>${t('field.akm')}</label><select id="d-akm">${optHtml(AKMK,s.akm)}</select></div>
-     <div class="field"><label>${t('field.cipher')}</label><select id="d-cipher">${optHtml(CIPHERK,s.cipher)}</select></div>
-     <div class="field"><label>${t('field.pmf')}</label><select id="d-pmf">${optHtml(PMFK,s.pmf)}</select></div>
-     <div class="field"><label>${t('field.psk')}</label><div style="display:flex;align-items:center;gap:8px"><input type="password" id="d-psk" value="${esc(s.psk||'')}" style="flex:1"><button type="button" class="btn ghost sm" title="${t('tip.showPsk')}" onclick="togglePskInput(this)">${EYE_OFF}</button></div></div>
-     <div class="hint">${t('ssid.modalHint')}</div>
+     <div class="field"><label>${t('field.akm')}</label><select id="d-akm" onchange="syncWlanSecurity()">${optHtml(AKMK,s.akm)}</select></div>
+     <div class="field" id="d-cipher-row"><label>${t('field.cipher')}</label><select id="d-cipher">${optHtml(CIPHERK,s.cipher)}</select></div>
+     <div class="hint" id="d-cipher-hint" style="display:none">${t('ssid.cipherLocked')}</div>
+     <div class="field" id="d-pmf-row"><label>${t('field.pmf')}</label><select id="d-pmf">${optHtml(PMFK,s.pmf)}</select></div>
+     <div id="d-psk-row" class="field"><label>${t('field.psk')}</label><div style="display:flex;align-items:center;gap:8px"><input type="password" id="d-psk" value="${esc(s.psk||'')}" style="flex:1"><button type="button" class="btn ghost sm" title="${t('tip.showPsk')}" onclick="togglePskInput(this)">${EYE_OFF}</button></div></div>
+     <div id="d-radius" style="display:none">
+       <div class="field"><label>${t('radius.source')}</label><select id="d-rsrc" onchange="syncWlanSecurity()">
+         ${optHtml(RSRCK,(s.radius&&s.radius.source)||'builtin')}</select></div>
+       <div id="d-radius-ext">
+         <div class="field"><label>${t('radius.authServer')}</label><input id="d-rsrv" value="${esc((s.radius&&s.radius.auth_server)||'')}" style="width:100%"></div>
+         <div class="field"><label>${t('radius.authPort')}</label><input type="number" id="d-rport" value="${(s.radius&&s.radius.auth_port)||1812}" style="width:110px"></div>
+         <div class="field"><label>${t('radius.acctServer')}</label><input id="d-racct" value="${esc((s.radius&&s.radius.acct_server)||'')}" oninput="syncRadiusAcct()" style="width:100%"></div>
+         <div class="field"><label>${t('radius.acctPort')}</label><input type="number" id="d-racctp" value="${(s.radius&&s.radius.acct_port)||0}" style="width:110px"></div>
+         <div class="field"><label>${t('radius.secret')}</label><input type="password" id="d-rsecret" value="${esc((s.radius&&s.radius.secret)||'')}" style="width:100%"></div>
+       </div>
+       <div class="hint" id="d-radius-hint"></div>
+     </div>
+     <div class="hint" id="d-psk-hint">${t('ssid.modalHint')}</div>
      <div class="field"><label>${t('field.vlan')}</label><select id="d-vlan" style="width:100%">${vlanOptions(w.vlan_id||0)}</select></div>
      <div class="hint">${t('ssid.vlanHint')}</div>
-     <div class="field"><label>${t('field.rekey')}</label><div style="display:flex;align-items:center;gap:8px"><input type="number" id="d-rekey" value="${w.rekey_period}" style="width:110px"><span class="muted">${t('field.seconds')}</span></div></div>
+     <div class="field" id="d-rekey-row"><label>${t('field.rekey')}</label><div style="display:flex;align-items:center;gap:8px"><input type="number" id="d-rekey" value="${w.rekey_period}" style="width:110px"><span class="muted">${t('field.seconds')}</span></div></div>
      <div class="field"><label>${t('field.maxClients')}</label><input type="number" id="d-max" value="${w.client_count||0}" ${limAttrs} style="width:110px"></div>
      <div class="hint">${clientLimitHint()}</div>
      <div class="field"><label>${t('field.broadcast')}</label><label class="muted"><input type="checkbox" id="d-bc" ${w.broadcast?'checked':''}> ${t('field.broadcastChk')}</label></div>
@@ -1449,16 +1534,27 @@ function openSsidModal(wlanId,opt={}){
      <div class="field"><label>${t('field.enable')}</label><label class="muted"><input type="checkbox" id="d-en" ${w.wlan_enable?'checked':''}> ${t('field.enableChk')}</label></div>`,
     async()=>{
       const ssid=$('d-ssid').value.trim(); if(!ssid){throw new Error(t('err.ssidEmpty'));}
+      const akm=$('d-akm').value;
+      const ent=akm==='dot1x';
+      const open=akm==='open';
+      const acctServer=$('d-racct').value.trim();
       const body={band:wBandSel,wlan_id:wlanId,ssid,
-        akm:$('d-akm').value,cipher:$('d-cipher').value,pmf:$('d-pmf').value,
-        psk:$('d-psk').value||null,
+        akm,cipher:open?'ccmp':$('d-cipher').value,pmf:open?'disabled':$('d-pmf').value,
+        psk:(ent||open)?null:($('d-psk').value||null),
+        radius:ent?{source:$('d-rsrc').value,
+          auth_server:$('d-rsrv').value.trim(),auth_port:+$('d-rport').value||1812,
+          acct_server:acctServer,acct_port:acctServer?(+$('d-racctp').value||1813):0,
+          secret:$('d-rsecret').value||null}:null,
         wlan_enable:$('d-en').checked,isolate:$('d-iso').checked,broadcast:$('d-bc').checked,
-        client_count:+$('d-max').value||0,vlan_id:+$('d-vlan').value||0,rekey_period:+$('d-rekey').value||0};
+        client_count:+$('d-max').value||0,vlan_id:+$('d-vlan').value||0,
+        rekey_period:open?0:(+$('d-rekey').value||0),
+        scope:w.scope||'all',scope_tier:w.scope_tier||null};
       const r=await apiJson('/api/wcfg/global/wlan','POST',body);
       let m=t('toast.ssidSaved'); const wn=r&&r.warnings;
       if(wn&&wn.length)m+=t('toast.ssidWarn',{msg:wn.join(t('sep.semi'))});
       toast(m); await loadWcfg(); renderWireless();
     });
+  syncWlanSecurity();
 }
 
 /* ---------- system settings ---------- */
