@@ -16,6 +16,6 @@ The release profile is tuned for binary size (`opt-level = "z"`, LTO,
 | Path | Contents |
 |---|---|
 | `src/` | CAPWAP core, session handling, persistence, web plane |
-| `src/vendor/` | RFC/H3C/TP-Link/Ruijie framing, profiles and private elements |
+| `src/vendor/` | RFC/H3C/TP-Link/Ruijie/Huawei framing, profiles and private elements |
 | `src/web/` | Axum routes and embedded frontend |
 | `doc/` | Protocol notes, settings coverage and certificate documentation |

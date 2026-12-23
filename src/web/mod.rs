@@ -42,20 +42,20 @@ use crate::config::{
     Akm, Cipher, ConfigUpdateCmd, ConfigUpdateRegistry, Pmf, RadiusPolicy, RadiusSource,
     SecurityPolicy,
 };
-use crate::fleet::{ClientGroup, FleetClientRange, ProductCapsStore, effective_client_range};
-use crate::vendor::h3c::ConfigUpdateElem;
-use crate::vendor::profile::VendorProfile;
 use crate::device::{self, DeviceStore};
 use crate::firmware::{FirmwarePolicy, FirmwareStore, UpgradeCmd, UpgradeRegistry};
+use crate::fleet::{effective_client_range, ClientGroup, FleetClientRange, ProductCapsStore};
 use crate::logx;
 use crate::radio::{H3cRadioHeader, RadioStore, RadioWlan};
 use crate::roaming::{RoamingPolicy, RoamingPolicyStore};
-use crate::security::ProfileStore;
 use crate::security::certs::CertStore;
-use crate::security::shares::ShareStore;
 use crate::security::creds::{Dot1xConfig, Dot1xStore, EapKind, Provider, SsidOverride};
+use crate::security::shares::ShareStore;
+use crate::security::ProfileStore;
 use crate::settings::{ListenAddr, WebSettings};
 use crate::station::StationStore;
+use crate::vendor::h3c::ConfigUpdateElem;
+use crate::vendor::profile::VendorProfile;
 use crate::wcfg::{ApOverride, Band, GlobalRadio, GlobalWlan, WifiVlan, WirelessConfigStore};
 use crate::wtpcmd::{WtpCmd, WtpCmdRegistry};
 
@@ -188,7 +188,10 @@ fn router(state: Arc<AppData>) -> Router {
         .route("/api/devices/{mac}", get(get_device).put(update_device))
         .route("/api/devices/{mac}/approve", post(approve_device))
         .route("/api/radios", get(list_radios))
-        .route("/api/devices/{mac}/wlans", get(list_device_wlans).post(set_device_wlan))
+        .route(
+            "/api/devices/{mac}/wlans",
+            get(list_device_wlans).post(set_device_wlan),
+        )
         .route(
             "/api/devices/{mac}/radios/{radio_id}",
             get(get_radio_h3c_header).put(set_radio_h3c_header),
@@ -196,7 +199,10 @@ fn router(state: Arc<AppData>) -> Router {
         .route("/api/stations", get(list_stations))
         .route("/api/profiles", get(list_profiles).post(create_profile))
         .route("/api/dot1x", get(get_dot1x).put(set_dot1x))
-        .route("/api/dot1x/users", get(list_eap_users).post(upsert_eap_user))
+        .route(
+            "/api/dot1x/users",
+            get(list_eap_users).post(upsert_eap_user),
+        )
         .route(
             "/api/dot1x/users/{username}",
             axum::routing::delete(delete_eap_user),
@@ -205,7 +211,10 @@ fn router(state: Arc<AppData>) -> Router {
             "/api/dot1x/ssids/{ssid}",
             axum::routing::delete(delete_dot1x_ssid),
         )
-        .route("/api/dot1x/ssids", get(list_dot1x_ssids).post(upsert_dot1x_ssid))
+        .route(
+            "/api/dot1x/ssids",
+            get(list_dot1x_ssids).post(upsert_dot1x_ssid),
+        )
         // AP images are multi-megabyte; axum's 2 MiB default body limit rejects
         // them before the multipart parser sees a single field.
         .route(
@@ -216,7 +225,10 @@ fn router(state: Arc<AppData>) -> Router {
         )
         .route("/api/devices/{mac}/upgrade", post(trigger_upgrade))
         .route("/api/system", get(get_system).put(set_system))
-        .route("/api/devices/{mac}/config-update", post(trigger_config_update))
+        .route(
+            "/api/devices/{mac}/config-update",
+            post(trigger_config_update),
+        )
         .route("/api/devices/{mac}/reset", post(reset_device))
         .route("/api/devices/{mac}/disable", post(disable_device))
         .route(
@@ -224,7 +236,10 @@ fn router(state: Arc<AppData>) -> Router {
             post(disconnect_station),
         )
         .route("/api/wcfg", get(get_wcfg))
-        .route("/api/wcfg/global/radio/{band}", get(get_global_radio).put(set_global_radio))
+        .route(
+            "/api/wcfg/global/radio/{band}",
+            get(get_global_radio).put(set_global_radio),
+        )
         .route(
             "/api/wcfg/global/wlan",
             get(list_global_wlans).post(set_global_wlan),
@@ -237,10 +252,7 @@ fn router(state: Arc<AppData>) -> Router {
             "/api/wcfg/override/{mac}/{band}",
             get(get_override).put(set_override).delete(clear_override),
         )
-        .route(
-            "/api/wcfg/vlan",
-            get(list_wifi_vlans).post(add_wifi_vlan),
-        )
+        .route("/api/wcfg/vlan", get(list_wifi_vlans).post(add_wifi_vlan))
         .route(
             "/api/wcfg/vlan/{vlan_id}",
             axum::routing::put(update_wifi_vlan).delete(delete_wifi_vlan),
@@ -444,11 +456,7 @@ impl AuthState {
 
 /// Authenticate the request cookie; public endpoints are the login page, the
 /// login submission itself, and the share links handed to end users.
-async fn require_session(
-    State(auth): State<Arc<AuthState>>,
-    req: Request,
-    next: Next,
-) -> Response {
+async fn require_session(State(auth): State<Arc<AuthState>>, req: Request, next: Next) -> Response {
     let path = req.uri().path();
     if path == "/login" || path == "/api/login" || path.starts_with("/api/share/") {
         return next.run(req).await;
@@ -609,8 +617,7 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 
 /// Minimal standard base64 encoder for the credential token.
 fn base64_encode(input: &[u8]) -> String {
-    const ALPHABET: &[u8; 64] =
-        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity((input.len() + 2) / 3 * 4);
     for chunk in input.chunks(3) {
         let b1 = *chunk.get(1).unwrap_or(&0);
@@ -659,6 +666,8 @@ struct DeviceDto {
     /// Last known AP LED state; `null` when the WTP never reported one (the
     /// TP-Link form reports it in every Echo Request).
     led_on: Option<bool>,
+    /// Whether the detected vendor profile has an LED control carrier.
+    led_supported: bool,
     /// Radio modes the product can express, as bitmasks over the normalized
     /// `vendor::mode` values (bit N = mode N). The UI greys out modes a band
     /// cannot run; uncatalogued products advertise every band mode.
@@ -684,6 +693,12 @@ impl DeviceDto {
             approved: d.approved,
             online,
             led_on: d.led_on,
+            led_supported: d
+                .vendor
+                .as_deref()
+                .and_then(VendorProfile::for_vendor_name)
+                .map(|p| p.supports_led())
+                .unwrap_or(true),
             mode_mask_24: crate::vendor::mode::device_mask(
                 d.vendor.as_deref().unwrap_or(""),
                 d.model.as_deref().unwrap_or(""),
@@ -810,6 +825,10 @@ struct FirmwareImageDto {
     hash: String,
     stored_path: String,
     uploaded_at: u64,
+    kind: String,
+    base_version: String,
+    inner_version: String,
+    models: Vec<String>,
 }
 
 impl From<&crate::firmware::FirmwareImage> for FirmwareImageDto {
@@ -826,6 +845,10 @@ impl From<&crate::firmware::FirmwareImage> for FirmwareImageDto {
             hash,
             stored_path: i.stored_path.clone(),
             uploaded_at: i.uploaded_at,
+            kind: i.kind.as_str().to_string(),
+            base_version: i.base_version.clone(),
+            inner_version: i.inner_version.clone(),
+            models: i.models.clone(),
         }
     }
 }
@@ -1076,11 +1099,19 @@ async fn set_device_wlan(
     Json(req): Json<RadioWlanReq>,
 ) -> Result<Json<RadioWlanDto>, ApiError> {
     let mac = device::mac_from_str(&mac).map_err(ApiError::from)?;
-    let wlan_id = req.wlan_id.unwrap_or(1);
-    let existing = st.radios.get_wlan(mac, req.radio_id, wlan_id)?;
-    let existing_radius = existing
+    let device = st.devices.get(mac)?;
+    let max_slot = device
         .as_ref()
-        .and_then(|w| w.security.radius.as_ref());
+        .map(|d| max_wlan_slots(d.vendor.as_deref()))
+        .unwrap_or(16);
+    let wlan_id = req.wlan_id.unwrap_or(1);
+    if !(1..=max_slot).contains(&wlan_id) {
+        return Err(ApiError::bad_request(format!(
+            "wlan_id must be within 1..={max_slot} for this device"
+        )));
+    }
+    let existing = st.radios.get_wlan(mac, req.radio_id, wlan_id)?;
+    let existing_radius = existing.as_ref().and_then(|w| w.security.radius.as_ref());
     let security = parse_security_policy(
         &req.akm,
         req.cipher.as_deref(),
@@ -1097,8 +1128,8 @@ async fn set_device_wlan(
         {
             builtin_radius_ready(&st)?;
         }
-        match st.devices.get(mac)? {
-            Some(d) if device_enterprise_ok(&st, &d) => {}
+        match &device {
+            Some(d) if device_enterprise_ok(&st, d) => {}
             Some(d) => {
                 return Err(ApiError {
                     status: StatusCode::CONFLICT,
@@ -1113,7 +1144,8 @@ async fn set_device_wlan(
         }
     }
     let mut warnings = policy_warnings(&st, &security);
-    let (client_count, limit_warning) = clamp_client_limit(device_client_range(&st, mac)?, req.client_count);
+    let (client_count, limit_warning) =
+        clamp_client_limit(device_client_range(&st, mac)?, req.client_count);
     warnings.extend(limit_warning);
     let w = RadioWlan {
         mac,
@@ -1372,8 +1404,8 @@ async fn set_dot1x(
             .ok_or_else(|| ApiError::bad_request("provider must be builtin or external"))?;
     }
     if let Some(v) = req.method {
-        cfg.method =
-            EapKind::parse(&v).ok_or_else(|| ApiError::bad_request("method must be peap, ttls or tls"))?;
+        cfg.method = EapKind::parse(&v)
+            .ok_or_else(|| ApiError::bad_request("method must be peap, ttls or tls"))?;
     }
     if let Some(v) = req.upstream_addr {
         cfg.upstream_addr = v;
@@ -1407,7 +1439,12 @@ async fn set_dot1x(
         ));
     }
     if matches!(cfg.provider, Provider::External) {
-        if cfg.upstream_addr.trim().parse::<std::net::SocketAddr>().is_err() {
+        if cfg
+            .upstream_addr
+            .trim()
+            .parse::<std::net::SocketAddr>()
+            .is_err()
+        {
             return Err(ApiError::bad_request(
                 "upstream_addr must be an IP:port address",
             ));
@@ -1463,9 +1500,7 @@ struct EapUserReq {
     note: Option<String>,
 }
 
-async fn list_eap_users(
-    State(st): State<Arc<AppData>>,
-) -> Result<Json<Vec<EapUserDto>>, ApiError> {
+async fn list_eap_users(State(st): State<Arc<AppData>>) -> Result<Json<Vec<EapUserDto>>, ApiError> {
     let users = st.dot1x.list_users()?;
     Ok(Json(
         users
@@ -1636,8 +1671,7 @@ async fn upload_firmware(
 
     let file_name = file_name.filter(|f| !f.is_empty());
     let file_bytes = file_bytes.unwrap_or_default();
-    let file_name =
-        file_name.ok_or_else(|| ApiError::bad_request("missing firmware file"))?;
+    let file_name = file_name.ok_or_else(|| ApiError::bad_request("missing firmware file"))?;
     if file_bytes.is_empty() {
         return Err(ApiError::bad_request("empty firmware file"));
     }
@@ -1652,8 +1686,9 @@ async fn upload_firmware(
         && (given(&vendor).is_none() || given(&model).is_none())
     {
         return Err(ApiError::bad_request(format!(
-            "unrecognized firmware '{file_name}': supported formats are h3c, tplink and ruijie; \
-             fill vendor and model to store it explicitly"
+            "unrecognized firmware '{file_name}': supported formats are {}; \
+             fill vendor and model to store it explicitly",
+            crate::firmware::SUPPORTED_FORMATS
         )));
     }
 
@@ -1725,6 +1760,42 @@ async fn trigger_upgrade(
         Some(i) => i,
         None => return Err(ApiError::not_found("image not found")),
     };
+    let device = st.devices.get(mac)?;
+    if img.is_patch() {
+        let vendor = device
+            .as_ref()
+            .and_then(|d| d.vendor.clone())
+            .unwrap_or_default();
+        if !vendor.is_empty() && !vendor.eq_ignore_ascii_case("huawei") {
+            return Err(ApiError::bad_request(
+                "patch firmware can only be applied to a Huawei WTP",
+            ));
+        }
+        let sw = device
+            .as_ref()
+            .and_then(|d| d.sw_version.clone())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                ApiError::bad_request(format!(
+                    "cannot verify patch {} baseline: WTP {} software version is unknown",
+                    img.version,
+                    device::mac_to_str(mac)
+                ))
+            })?;
+        if !crate::firmware::patch_base_matches(&img, &sw) {
+            return Err(ApiError::bad_request(format!(
+                "patch {} applies to baseline {}, but WTP {} runs {}",
+                img.version,
+                if img.base_version.is_empty() {
+                    img.inner_version.as_str()
+                } else {
+                    img.base_version.as_str()
+                },
+                device::mac_to_str(mac),
+                sw
+            )));
+        }
+    }
     let bytes = st.fw.load_image_bytes(req.image_id)?.unwrap_or_default();
     let name = format!(
         "{}/{}/{}/{}",
@@ -1738,6 +1809,8 @@ async fn trigger_upgrade(
             image: bytes,
             name: img.file_name.clone(),
             version: img.version.clone(),
+            kind: img.kind,
+            base_version: img.base_version.clone(),
         },
     ) {
         // No live session: with startup updates disabled an offline WTP cannot
@@ -1748,18 +1821,21 @@ async fn trigger_upgrade(
                 device::mac_to_str(mac)
             )));
         }
-        // No live session: queue the image so an H3C WTP is told about it in
-        // its Join Response (the M60 join-time entry) rather than dropping the
-        // request.
-        // Either side can identify the H3C path: the device may not have joined
-        // yet (no vendor recorded) while the selected image is an H3C one.
-        let is_h3c = img.vendor.eq_ignore_ascii_case("h3c")
-            || st
-                .devices
-                .get(mac)?
-                .map(|d| d.vendor.as_deref() == Some("h3c"))
-                .unwrap_or(false);
-        if !is_h3c {
+        // No live session: queue the image so the WTP is told about it on its
+        // next join (H3C/Ruijie in the Join Response, Huawei when it enters Run).
+        // Either side identifies the supported vendors: the device may not have
+        // joined yet (no vendor recorded) while the selected image's vendor is
+        // known.
+        let vendor = st
+            .devices
+            .get(mac)?
+            .and_then(|d| d.vendor)
+            .unwrap_or_else(|| img.vendor.clone());
+        let supported = matches!(
+            vendor.to_ascii_lowercase().as_str(),
+            "h3c" | "ruijie" | "huawei"
+        );
+        if !supported {
             return Err(ApiError::not_found(format!(
                 "WTP {} is not in a live session",
                 device::mac_to_str(mac)
@@ -1767,7 +1843,7 @@ async fn trigger_upgrade(
         }
         st.upgrade.queue_pending(mac, img.id);
         logx::firmware(format!(
-            "firmware {} queued for WTP {} (announced at next join)",
+            "firmware {} queued for WTP {} (announced when the WTP next joins)",
             name,
             device::mac_to_str(mac)
         ));
@@ -1816,12 +1892,12 @@ impl ConfigUpdateElemReq {
                 ConfigUpdateElem::Channel { radio, channel }
             }
             ConfigUpdateElemReq::Power { radio, power } => ConfigUpdateElem::Power { radio, power },
-            ConfigUpdateElemReq::AcAddressChange { ip } => ConfigUpdateElem::AcAddressChange(
-                ip.parse().map_err(|_| ApiError {
+            ConfigUpdateElemReq::AcAddressChange { ip } => {
+                ConfigUpdateElem::AcAddressChange(ip.parse().map_err(|_| ApiError {
                     status: StatusCode::BAD_REQUEST,
                     msg: format!("invalid AC address: {ip}"),
-                })?,
-            ),
+                })?)
+            }
         })
     }
 }
@@ -1853,6 +1929,20 @@ async fn trigger_config_update(
     });
     for e in req.elements {
         elems.push(e.into_elem()?);
+    }
+    // Reject LED control for a vendor profile without a carrier (Huawei) so
+    // the capability is disabled at the API boundary, not only logged later.
+    if led.is_some() {
+        if let Some(d) = st.devices.get(mac)? {
+            if let Some(profile) = d.vendor.as_deref().and_then(VendorProfile::for_vendor_name) {
+                if !profile.supports_led() {
+                    return Err(ApiError::bad_request(format!(
+                        "LED control is not supported by {}",
+                        d.vendor.as_deref().unwrap_or("this device")
+                    )));
+                }
+            }
+        }
     }
     // The LED state is also a per-device setting: remember the requested value
     // so it is shown in the UI and re-applied when the WTP next enters Run,
@@ -2112,6 +2202,22 @@ fn device_enterprise_ok(st: &AppData, d: &crate::device::Device) -> bool {
         .satisfied()
 }
 
+/// Maximum WLAN slots per radio for a vendor family. TP-Link smart-roam
+/// firmware carries eight slots; the other supported families accept sixteen.
+fn max_wlan_slots(vendor: Option<&str>) -> u8 {
+    let vendor: String = vendor
+        .unwrap_or("")
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .flat_map(|c| c.to_lowercase())
+        .collect();
+    if vendor == "tplink" {
+        8
+    } else {
+        16
+    }
+}
+
 /// Refuse an enterprise WLAN when any AP in its deployment scope cannot
 /// express 802.1X. An uncharacterized AP fails closed. The message names the
 /// offending models so the operator can scope the SSID around them.
@@ -2182,7 +2288,10 @@ fn fleet_profiles(st: &AppData) -> Vec<VendorProfile> {
             }
             let profile = match d.vendor.as_deref() {
                 Some(v) if v.eq_ignore_ascii_case("h3c") => Some(VendorProfile::H3c),
-                Some(v) if v.eq_ignore_ascii_case("tp-link") || v.eq_ignore_ascii_case("tplink") => {
+                Some(v) if v.eq_ignore_ascii_case("huawei") => Some(VendorProfile::Huawei),
+                Some(v)
+                    if v.eq_ignore_ascii_case("tp-link") || v.eq_ignore_ascii_case("tplink") =>
+                {
                     Some(VendorProfile::TpLink)
                 }
                 Some(v) if v.eq_ignore_ascii_case("ruijie") => Some(VendorProfile::Ruijie),
@@ -2401,7 +2510,10 @@ fn fleet_client_range(st: &AppData) -> Result<Option<FleetClientRange>, ApiError
 }
 
 /// Effective client range for a single AP (a per-device WLAN edit).
-fn device_client_range(st: &AppData, mac: device::Mac) -> Result<Option<FleetClientRange>, ApiError> {
+fn device_client_range(
+    st: &AppData,
+    mac: device::Mac,
+) -> Result<Option<FleetClientRange>, ApiError> {
     let Some(d) = st.devices.get(mac)? else {
         return Ok(None);
     };
@@ -2411,10 +2523,7 @@ fn device_client_range(st: &AppData, mac: device::Mac) -> Result<Option<FleetCli
 
 /// Fold a requested client limit (0 = no limit) into what the target products
 /// can express, returning the effective value plus a caveat when it changed.
-fn clamp_client_limit(
-    range: Option<FleetClientRange>,
-    requested: u32,
-) -> (u32, Option<String>) {
+fn clamp_client_limit(range: Option<FleetClientRange>, requested: u32) -> (u32, Option<String>) {
     let Some(f) = range else {
         return (requested, None);
     };
@@ -2580,7 +2689,9 @@ fn parse_scope(scope: Option<&str>, tier: Option<&str>) -> Result<Scope, ApiErro
     }
 }
 
-async fn list_global_wlans(State(st): State<Arc<AppData>>) -> Result<Json<Vec<GlobalWlanDto>>, ApiError> {
+async fn list_global_wlans(
+    State(st): State<Arc<AppData>>,
+) -> Result<Json<Vec<GlobalWlanDto>>, ApiError> {
     let mut out = Vec::new();
     for b in Band::ALL {
         for w in st.wcfg.list_global_wlans(b.radio_id())? {
@@ -2598,6 +2709,18 @@ async fn set_global_wlan(
     Json(req): Json<GlobalWlanReq>,
 ) -> Result<Json<GlobalWlanDto>, ApiError> {
     let wlan_id = req.wlan_id.unwrap_or(1);
+    let max_slot = st
+        .devices
+        .list()?
+        .into_iter()
+        .map(|d| max_wlan_slots(d.vendor.as_deref()))
+        .min()
+        .unwrap_or(16);
+    if !(1..=max_slot).contains(&wlan_id) {
+        return Err(ApiError::bad_request(format!(
+            "wlan_id must be within 1..={max_slot} for the managed fleet"
+        )));
+    }
     let existing = st.wcfg.get_global_wlan(req.band, wlan_id)?;
     // An edit that omits both scope fields keeps the stored scope instead of
     // silently resetting a tier-scoped SSID to all APs.
@@ -2605,9 +2728,7 @@ async fn set_global_wlan(
         (None, None) => existing.as_ref().map(|w| w.scope).unwrap_or(Scope::All),
         _ => parse_scope(req.scope.as_deref(), req.scope_tier.as_deref())?,
     };
-    let existing_radius = existing
-        .as_ref()
-        .and_then(|w| w.security.radius.as_ref());
+    let existing_radius = existing.as_ref().and_then(|w| w.security.radius.as_ref());
     let security = parse_security_policy(
         &req.akm,
         req.cipher.as_deref(),
@@ -2627,7 +2748,8 @@ async fn set_global_wlan(
         enterprise_scope_gate(&st, &scope)?;
     }
     let mut warnings = policy_warnings(&st, &security);
-    let (client_count, limit_warning) = clamp_client_limit(fleet_client_range(&st)?, req.client_count);
+    let (client_count, limit_warning) =
+        clamp_client_limit(fleet_client_range(&st)?, req.client_count);
     warnings.extend(limit_warning);
     // Only defined VLANs may be referenced; 0 means untagged.
     if req.vlan_id != 0 {
@@ -2890,6 +3012,8 @@ struct RoamingPolicySaveDto {
     pushed: usize,
     /// Approved APs that are not connected; they get the policy on next join.
     offline: usize,
+    /// Approved APs whose vendor has no roaming wire path.
+    unsupported: usize,
 }
 
 async fn roaming_policy_get(State(st): State<Arc<AppData>>) -> Json<RoamingPolicyDto> {
@@ -2908,7 +3032,19 @@ async fn roaming_policy_put(
 
     let mut pushed = 0;
     let mut offline = 0;
+    let mut unsupported = 0;
     for d in st.devices.list()?.into_iter().filter(|d| d.approved) {
+        let profile = d.vendor.as_deref().and_then(VendorProfile::for_vendor_name);
+        // H3C, TP-Link and Huawei have a roaming wire path; the CAPWAP side
+        // sends nothing for other profiles (and for unknown vendors), so
+        // reporting them as pushed would be wrong.
+        if !matches!(
+            profile,
+            Some(VendorProfile::H3c) | Some(VendorProfile::TpLink) | Some(VendorProfile::Huawei)
+        ) {
+            unsupported += 1;
+            continue;
+        }
         if st.cfg_update.trigger(
             d.mac,
             ConfigUpdateCmd::Roaming {
@@ -2938,6 +3074,7 @@ async fn roaming_policy_put(
         policy: policy.into(),
         pushed,
         offline,
+        unsupported,
     }))
 }
 
@@ -2947,8 +3084,18 @@ async fn roaming_plan(
     State(st): State<Arc<AppData>>,
     Query(q): Query<RoamingPlanQuery>,
 ) -> Result<Json<RoamingPlanDto>, ApiError> {
-    let tier = parse_or(q.tier.as_deref(), Tier::T1Responsive, "tier", Tier::from_str)?;
-    let mode = parse_or(q.mode.as_deref(), FleetMode::BestEffort, "mode", FleetMode::from_str)?;
+    let tier = parse_or(
+        q.tier.as_deref(),
+        Tier::T1Responsive,
+        "tier",
+        Tier::from_str,
+    )?;
+    let mode = parse_or(
+        q.mode.as_deref(),
+        FleetMode::BestEffort,
+        "mode",
+        FleetMode::from_str,
+    )?;
     let security = parse_or(
         q.security.as_deref(),
         SsidSecurity::Psk,
@@ -3096,7 +3243,9 @@ async fn update_wifi_vlan(
     Json(req): Json<WifiVlanReq>,
 ) -> Result<Json<WcfgDto>, ApiError> {
     if !st.wcfg.vlan_exists(vlan_id)? {
-        return Err(ApiError::not_found(format!("VLAN {vlan_id} is not defined")));
+        return Err(ApiError::not_found(format!(
+            "VLAN {vlan_id} is not defined"
+        )));
     }
     let name = vlan_validate(&req)?;
     if req.vlan_id != vlan_id && st.wcfg.vlan_exists(req.vlan_id)? {
@@ -3115,7 +3264,10 @@ async fn update_wifi_vlan(
     if req.vlan_id != vlan_id {
         propagate_global(&st)?;
     }
-    logx::admin(format!("WiFi VLAN updated: id {vlan_id} -> {}", req.vlan_id));
+    logx::admin(format!(
+        "WiFi VLAN updated: id {vlan_id} -> {}",
+        req.vlan_id
+    ));
     Ok(Json(wcfg_dto(&st)?))
 }
 
@@ -3124,7 +3276,9 @@ async fn delete_wifi_vlan(
     Path(vlan_id): Path<u16>,
 ) -> Result<Json<WcfgDto>, ApiError> {
     if !st.wcfg.vlan_exists(vlan_id)? {
-        return Err(ApiError::not_found(format!("VLAN {vlan_id} is not defined")));
+        return Err(ApiError::not_found(format!(
+            "VLAN {vlan_id} is not defined"
+        )));
     }
     let used = st
         .wcfg
@@ -3156,7 +3310,9 @@ async fn get_override(
     Path((mac, band)): Path<(String, u8)>,
 ) -> Result<Json<Option<ApOverrideDto>>, ApiError> {
     let mac = device::mac_from_str(&mac).map_err(ApiError::from)?;
-    Ok(Json(st.wcfg.get_override(mac, band)?.map(ApOverrideDto::from)))
+    Ok(Json(
+        st.wcfg.get_override(mac, band)?.map(ApOverrideDto::from),
+    ))
 }
 
 /// Set a per-AP override (absent fields inherit the global value). The AP's
@@ -3317,8 +3473,16 @@ pub async fn serve(state: Arc<AppData>, settings: WebSettings) -> Result<()> {
     // HTTP is loopback-only (enforced by validate); HTTPS is the public listener.
     let https_app = app.layer(Extension(Scheme::Https));
     tokio::try_join!(
-        async { axum::serve(http, http_app).await.map_err(anyhow::Error::from) },
-        async { axum::serve(tls_listener, https_app).await.map_err(anyhow::Error::from) },
+        async {
+            axum::serve(http, http_app)
+                .await
+                .map_err(anyhow::Error::from)
+        },
+        async {
+            axum::serve(tls_listener, https_app)
+                .await
+                .map_err(anyhow::Error::from)
+        },
     )?;
     Ok(())
 }
@@ -3364,7 +3528,11 @@ impl Listener for TlsListener {
 fn load_or_create_identity(
     settings: &WebSettings,
     bind: ListenAddr,
-) -> Result<(Vec<rustls::pki_types::CertificateDer<'static>>, rustls::pki_types::PrivateKeyDer<'static>, String)> {
+) -> Result<(
+    Vec<rustls::pki_types::CertificateDer<'static>>,
+    rustls::pki_types::PrivateKeyDer<'static>,
+    String,
+)> {
     let cert_path = settings
         .https_cert
         .clone()
@@ -3423,7 +3591,9 @@ fn load_pem_certs(path: &FsPath) -> Result<Vec<rustls::pki_types::CertificateDer
     let mut out = Vec::new();
     for block in blocks {
         if block.tag() == "CERTIFICATE" {
-            out.push(rustls::pki_types::CertificateDer::from(block.into_contents()));
+            out.push(rustls::pki_types::CertificateDer::from(
+                block.into_contents(),
+            ));
         }
     }
     if out.is_empty() {
@@ -3433,7 +3603,9 @@ fn load_pem_certs(path: &FsPath) -> Result<Vec<rustls::pki_types::CertificateDer
 }
 
 fn load_pem_key(path: &FsPath) -> Result<rustls::pki_types::PrivateKeyDer<'static>> {
-    use rustls::pki_types::{PrivateKeyDer, PrivatePkcs1KeyDer, PrivatePkcs8KeyDer, PrivateSec1KeyDer};
+    use rustls::pki_types::{
+        PrivateKeyDer, PrivatePkcs1KeyDer, PrivatePkcs8KeyDer, PrivateSec1KeyDer,
+    };
     let data = fs::read(path).with_context(|| format!("read {}", path.display()))?;
     let blocks = pem::parse_many(&data).with_context(|| format!("parse PEM {}", path.display()))?;
     for block in blocks {
@@ -3452,7 +3624,11 @@ fn load_pem_key(path: &FsPath) -> Result<rustls::pki_types::PrivateKeyDer<'stati
 /// Create a self-signed certificate covering loopback, the bind address and the
 /// host name, and write certificate and key as PEM.
 fn generate_self_signed(cert_path: &FsPath, key_path: &FsPath, bind: ListenAddr) -> Result<()> {
-    let mut sans = vec!["localhost".to_string(), "127.0.0.1".to_string(), "::1".to_string()];
+    let mut sans = vec![
+        "localhost".to_string(),
+        "127.0.0.1".to_string(),
+        "::1".to_string(),
+    ];
     if !bind.addr.is_unspecified() {
         let addr = bind.addr.to_string();
         if !sans.contains(&addr) {
@@ -3486,8 +3662,7 @@ fn generate_self_signed(cert_path: &FsPath, key_path: &FsPath, bind: ListenAddr)
     fs::write(cert_path, cert.pem()).with_context(|| format!("write {}", cert_path.display()))?;
     fs::write(key_path, key.serialize_pem())
         .with_context(|| format!("write {}", key_path.display()))?;
-    fs::write(self_signed_marker(cert_path), b"")
-        .with_context(|| "write self-signed marker")?;
+    fs::write(self_signed_marker(cert_path), b"").with_context(|| "write self-signed marker")?;
     Ok(())
 }
 
@@ -3701,8 +3876,7 @@ mod tests {
 
     #[tokio::test]
     async fn https_listener_marks_session_cookie_secure() {
-        let app = with_auth(router(test_state()), &auth_settings())
-            .layer(Extension(Scheme::Https));
+        let app = with_auth(router(test_state()), &auth_settings()).layer(Extension(Scheme::Https));
         let ok = post_login(&app, "admin", "s3cret").await;
         assert_eq!(ok.status(), StatusCode::SEE_OTHER);
         let cookie = ok
@@ -3995,11 +4169,8 @@ mod tests {
 
     #[test]
     fn self_signed_identity_is_reused() {
-        let dir = std::env::temp_dir().join(format!(
-            "miniac-tls-{}-{}",
-            std::process::id(),
-            line!()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("miniac-tls-{}-{}", std::process::id(), line!()));
         let cert = dir.join("cert.pem");
         let key = dir.join("key.pem");
         let loopback = ListenAddr {
@@ -4250,7 +4421,10 @@ mod tests {
                     ConfigUpdateElem::Led(1),
                     ConfigUpdateElem::Telnet(0),
                     ConfigUpdateElem::ApName(b"WTP-1".to_vec()),
-                    ConfigUpdateElem::Channel { radio: 1, channel: 36 },
+                    ConfigUpdateElem::Channel {
+                        radio: 1,
+                        channel: 36
+                    },
                 ]
             ),
             _ => panic!("expected a queued Push command"),
@@ -4310,7 +4484,14 @@ mod tests {
         let mac = [1, 2, 3, 4, 5, 7];
         state
             .devices
-            .register(mac, Some("10.0.0.10"), None, Some("acme"), Some("ap-basic"), "discovery")
+            .register(
+                mac,
+                Some("10.0.0.10"),
+                None,
+                Some("acme"),
+                Some("ap-basic"),
+                "discovery",
+            )
             .unwrap();
         state.devices.approve(mac).unwrap();
         let app = router(state.clone());
@@ -4365,7 +4546,10 @@ mod tests {
         let bytes = res.into_body().collect().await.unwrap().to_bytes();
         let saved: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(saved["pushed"], 0);
-        assert_eq!(saved["offline"], 1);
+        // Unknown vendors have no roaming wire path, so the AP is unsupported
+        // rather than offline.
+        assert_eq!(saved["offline"], 0);
+        assert_eq!(saved["unsupported"], 1);
         let got = state.roaming_policy.get();
         assert!(got.dot11r && got.band_steer && got.rssi_steer);
         assert_eq!((got.rssi, got.kick_rssi, got.period), (-70, -80, 600));
@@ -4409,10 +4593,7 @@ mod tests {
         // BestEffort still keeps it in the single SSID.
         assert_eq!(plan["members"][0]["eligible"], false);
         assert!(plan["members"][0].get("trigger").is_none());
-        assert_eq!(
-            plan["members"][0]["reasons"][0]["code"],
-            "tier_not_met"
-        );
+        assert_eq!(plan["members"][0]["reasons"][0]["code"], "tier_not_met");
         assert_eq!(plan["ssid"]["included"][0], "01:02:03:04:05:06");
         assert!(plan["ssid"]["excluded"].as_array().unwrap().is_empty());
     }
@@ -4473,6 +4654,85 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn huawei_enterprise_wlan_is_allowed_and_led_is_disabled() {
+        let state = test_state();
+        let mac = [1, 2, 3, 4, 5, 6];
+        let macs = device::mac_to_str(mac);
+        state
+            .devices
+            .register(
+                mac,
+                Some("10.0.0.9"),
+                Some("V600R025C00SPC100"),
+                Some("huawei"),
+                Some("AirEngine 5773"),
+                "discovery",
+            )
+            .unwrap();
+        state.devices.approve(mac).unwrap();
+        let mut cfg = state.dot1x.config().unwrap();
+        cfg.enabled = true;
+        cfg.shared_secret = "radius-secret".into();
+        state.dot1x.set_config(&cfg).unwrap();
+
+        let app = router(state.clone());
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/wcfg/global/wlan")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "band": 1, "wlan_id": 4, "ssid": "corp",
+                            "akm": "dot1x", "cipher": "ccmp", "pmf": "capable",
+                            "radius": { "source": "builtin" }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+
+        // Huawei has no LED carrier: the API refuses instead of storing a
+        // setting that would never be pushed.
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/devices/{macs}/config-update"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({ "elements": [{ "type": "led", "value": 1 }] })
+                            .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(state.devices.get(mac).unwrap().unwrap().led_on, None);
+
+        // The device DTO advertises the missing carrier to the UI.
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/devices/{macs}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let body = res.into_body().collect().await.unwrap().to_bytes();
+        let dto: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(dto["led_supported"], false);
+    }
+
+    #[tokio::test]
     async fn wcfg_global_override_and_commit() {
         let state = test_state();
         let mac = [1, 2, 3, 4, 5, 6];
@@ -4485,9 +4745,13 @@ mod tests {
         let app = router(state.clone());
 
         // Global 2.4G radio: manual channel 6, power 2.
-        let res = put_json(&app, "/api/wcfg/global/radio/1", serde_json::json!({
-            "channel_mode": 1, "channel": 6, "power": 2
-        }))
+        let res = put_json(
+            &app,
+            "/api/wcfg/global/radio/1",
+            serde_json::json!({
+                "channel_mode": 1, "channel": 6, "power": 2
+            }),
+        )
         .await;
         assert_eq!(res.status(), StatusCode::OK);
 

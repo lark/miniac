@@ -31,9 +31,47 @@ impl AcCap {
             .flat_map(|c| c.to_lowercase())
             .collect();
         let h3c = vendor == "h3c";
+        let huawei = vendor == "huawei";
         let tplink = vendor == "tplink";
         let ruijie = vendor == "ruijie";
         let tplink_dms = tplink && crate::vendor::tplink_dms::is_dms_generation(model);
+        if huawei {
+            // AirEngine: the standard WLAN configuration (Add WLAN + RSN IE)
+            // carries PSK/SAE, cipher and PMF; the private configuration
+            // message carries enterprise profiles and the RADIUS endpoint.
+            // Per-VAP roaming switches ride WCTRL TLVs inside element 37
+            // (11k, 11v, 11r over-air/over-DS and band steering); per-radio
+            // WCTRL TLVs under message type 7 carry smart-roam SNR/rate
+            // thresholds and load balancing. Remaining PMK/FT details still
+            // fail closed.
+            return match feature {
+                AkmEap => SupportLevel::AcAssisted,
+                AkmPsk | AkmSae | CipherCcmp | PmfDisabled | PmfCapable | PmfRequired => {
+                    SupportLevel::Native
+                }
+                RrmCapabilityIe
+                | RrmNeighborReport
+                | RrmBeaconReportPassive
+                | RrmBeaconReportActive
+                | BtmApLocal
+                | BtmDisassocImminent
+                | FtPsk
+                | FtEap
+                | FtOverAir
+                | FtOverDs
+                | FtPmkR0Local
+                | FtPmkR0FromEap
+                | AkmFtPsk
+                | AkmFtEap
+                | PmkOverDs
+                | PmkLocal
+                | SteerRssiKick
+                | SteerBandSteer
+                | SteerLoadBalance
+                | SteerBtmTrigger => SupportLevel::AcAssisted,
+                _ => SupportLevel::Unsupported,
+            };
+        }
         match feature {
             // H3C AX60/M60: 11r rides the mtype 29/33 fe0c/fe1a/fe1b chain.
             // 11k/11v and FT-EAP have no FIT configuration surface, and
@@ -61,12 +99,11 @@ impl AcCap {
                 SupportLevel::AcAssisted
             }
 
-            // Enterprise AKM: the dms generation (TL-7AP…) parses the
-            // SEC_OPTION enterprise form and applies the RADIUS endpoint, so
-            // the AC can assist it. The AC100 generation and the other
-            // calibrated vendors still fail closed: the AP1300GI parser
-            // accepts security option 1 (PSK) only, and H3C/Ruijie have no
-            // 802.1X push path.
+            // Enterprise AKM: TP-Link dms (TL-7AP…) parses the SEC_OPTION
+            // enterprise form and applies the RADIUS endpoint. AC100, H3C and
+            // Ruijie still fail closed: the AP1300GI parser accepts security
+            // option 1 (PSK) only, and H3C/Ruijie have no 802.1X push path.
+            // (Huawei's private configuration is handled above.)
             AkmEap if tplink_dms => SupportLevel::AcAssisted,
             AkmEap | AkmEapSha256 | AkmEapSuiteB if h3c || tplink || ruijie => {
                 SupportLevel::Unsupported
@@ -194,6 +231,55 @@ mod tests {
             AcCap::level("ruijie", "", Feature::AkmEap),
             SupportLevel::Unsupported
         );
+        // Huawei carries the enterprise endpoint in its private configuration.
+        assert_eq!(
+            AcCap::level("huawei", "", Feature::AkmEap),
+            SupportLevel::AcAssisted
+        );
+        assert_eq!(
+            AcCap::level("huawei", "", Feature::AkmEapSha256),
+            SupportLevel::Unsupported
+        );
+    }
+
+    #[test]
+    fn huawei_ac_capabilities_fail_closed_outside_the_wlan_push() {
+        use Feature::*;
+        for (feature, level) in [
+            (AkmPsk, SupportLevel::Native),
+            (AkmSae, SupportLevel::Native),
+            (CipherCcmp, SupportLevel::Native),
+            (PmfDisabled, SupportLevel::Native),
+            (PmfCapable, SupportLevel::Native),
+            (PmfRequired, SupportLevel::Native),
+            (AkmEap, SupportLevel::AcAssisted),
+            // WCTRL TLVs carry 11k/11v/11r (air + DS), band steering,
+            // smart-roam SNR thresholds and load balance; GCMP-256,
+            // enterprise SHA variants, PMK relay/cache and MAB/accounting
+            // still fail closed.
+            (AkmEapSha256, SupportLevel::Unsupported),
+            (AkmEapSuiteB, SupportLevel::Unsupported),
+            (AkmFtPsk, SupportLevel::AcAssisted),
+            (AkmFtEap, SupportLevel::AcAssisted),
+            (AkmFtSae, SupportLevel::Unsupported),
+            (RrmNeighborReport, SupportLevel::AcAssisted),
+            (BtmApLocal, SupportLevel::AcAssisted),
+            (FtPsk, SupportLevel::AcAssisted),
+            (FtSae, SupportLevel::Unsupported),
+            (FtOverDs, SupportLevel::AcAssisted),
+            (FtPmkR0Local, SupportLevel::AcAssisted),
+            (FtPmkR0FromEap, SupportLevel::AcAssisted),
+            (PmkLocal, SupportLevel::AcAssisted),
+            (PmkOverDs, SupportLevel::AcAssisted),
+            (SteerRssiKick, SupportLevel::AcAssisted),
+            (SteerBandSteer, SupportLevel::AcAssisted),
+            (SteerLoadBalance, SupportLevel::AcAssisted),
+            (CipherGcmp256, SupportLevel::Unsupported),
+            (SecMab, SupportLevel::Unsupported),
+            (SecAccounting, SupportLevel::Unsupported),
+        ] {
+            assert_eq!(AcCap::level("huawei", "", feature), level, "{feature:?}");
+        }
     }
 
     #[test]

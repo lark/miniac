@@ -265,6 +265,41 @@ impl DeviceStore {
         Ok(())
     }
 
+    /// Huawei enterprise profile slots previously pushed to this WTP.
+    pub fn huawei_profile_slots(&self, mac: Mac) -> Result<Vec<(u8, u8)>> {
+        let conn = self.db.lock();
+        let mut stmt = conn.prepare(
+            "SELECT radio_id, wlan_id FROM huawei_profiles WHERE mac=?1 ORDER BY radio_id, wlan_id",
+        )?;
+        let rows = stmt.query_map(params![&mac[..]], |row| {
+            Ok((
+                row.get::<_, i64>(0)? as u8,
+                row.get::<_, i64>(1)? as u8,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Replace the remembered Huawei enterprise profile slots for this WTP.
+    pub fn replace_huawei_profile_slots(&self, mac: Mac, slots: &[(u8, u8)]) -> Result<()> {
+        let conn = self.db.lock();
+        conn.execute(
+            "DELETE FROM huawei_profiles WHERE mac=?1",
+            params![&mac[..]],
+        )?;
+        for (radio_id, wlan_id) in slots {
+            conn.execute(
+                "INSERT INTO huawei_profiles (mac, radio_id, wlan_id) VALUES (?1, ?2, ?3)",
+                params![&mac[..], *radio_id as i64, *wlan_id as i64],
+            )?;
+        }
+        Ok(())
+    }
+
     /// Set the user-managed metadata: `name` and `description`.
     pub fn set_metadata(&self, mac: Mac, name: &str, description: &str) -> Result<()> {
         let conn = self.db.lock();
@@ -301,6 +336,102 @@ impl DeviceStore {
             params![&mac[..], i64::from(on)],
         )?;
         Ok(())
+    }
+
+    /// The device's DTLS bootstrap PSK, if one has been issued.
+    pub fn psk(&self, mac: Mac) -> Result<Option<String>> {
+        let conn = self.db.lock();
+        let psk: Option<String> = conn
+            .query_row(
+                "SELECT psk FROM devices WHERE mac=?1",
+                params![&mac[..]],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        Ok(psk.filter(|s| crate::bootstrap::valid_psk(s)))
+    }
+
+    /// Return the device's bootstrap PSK, generating and persisting one on
+    /// first use. A stored value the WTP provisioning path would reject is
+    /// replaced so a bad row cannot block provisioning forever. Called when an
+    /// approved WTP is about to receive its PSK over the plaintext bootstrap
+    /// session; a pending WTP never gets one so the first secure reconnect only
+    /// happens after provisioning.
+    pub fn ensure_psk(&self, mac: Mac) -> Result<String> {
+        let conn = self.db.lock();
+        let existing: Option<String> = conn
+            .query_row(
+                "SELECT psk FROM devices WHERE mac=?1",
+                params![&mac[..]],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        if let Some(psk) = existing.filter(|s| crate::bootstrap::valid_psk(s)) {
+            return Ok(psk);
+        }
+        let psk = crate::bootstrap::generate_psk();
+        let n = conn.execute(
+            "UPDATE devices SET psk=?2 WHERE mac=?1",
+            params![&mac[..], &psk],
+        )?;
+        if n == 0 {
+            return Err(anyhow!("device {} not found", mac_to_str(mac)));
+        }
+        Ok(psk)
+    }
+
+    /// Approved device at `ip` with an issued PSK, used when a DTLS ClientHello
+    /// arrives before the peer's MAC has been cached from a discovery.
+    pub fn approved_psk_for_ip(&self, ip: &str) -> Result<Option<String>> {
+        let conn = self.db.lock();
+        let psk: Option<String> = conn
+            .query_row(
+                // Two approved devices can share an IP (NAT, DHCP reuse); the
+                // most recently seen one is the best guess for this handshake.
+                "SELECT psk FROM devices
+                 WHERE ip_addr=?1 AND approved=1 AND psk IS NOT NULL AND psk<>''
+                 ORDER BY last_seen DESC LIMIT 1",
+                params![ip],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        Ok(psk.filter(|s| crate::bootstrap::valid_psk(s)))
+    }
+
+    /// Look up a device by its last reported IP address.
+    pub fn by_ip(&self, ip: &str) -> Result<Option<Device>> {
+        let dev = {
+            let conn = self.db.lock();
+            let row = conn
+                .query_row(
+                    &format!("SELECT {COLS} FROM devices WHERE ip_addr=?1 LIMIT 1"),
+                    params![ip],
+                    |r| {
+                        Ok(Row {
+                            mac: r.get(0)?,
+                            name: r.get(1)?,
+                            description: r.get(2)?,
+                            vendor: r.get(3)?,
+                            model: r.get(4)?,
+                            hw_version: r.get(5)?,
+                            sw_version: r.get(6)?,
+                            ip_addr: r.get(7)?,
+                            state: r.get(8)?,
+                            first_seen: r.get(9)?,
+                            last_seen: r.get(10)?,
+                            joined_at: r.get(11)?,
+                            approved: r.get::<_, i64>(12)? != 0,
+                            led_on: r.get(13)?,
+                        })
+                    },
+                )
+                .optional()?;
+            row.map(row_to_device).transpose()?
+        };
+        Ok(dev.map(|d| self.with_live_last_seen(d)))
     }
 
     /// Look up a single device.
@@ -526,5 +657,51 @@ mod tests {
 
         s.flush_last_seen().unwrap();
         assert!(stored() as u64 >= shown, "flush persists the live value");
+    }
+
+    #[test]
+    fn psk_is_issued_once_and_looked_up_by_ip() {
+        let s = store();
+        let mac = [0x00, 0x00, 0x00, 0x00, 0x00, 0x44];
+        s.register(mac, Some("10.0.0.44"), None, None, None, "registered")
+            .unwrap();
+        assert_eq!(s.psk(mac).unwrap(), None);
+        let psk = s.ensure_psk(mac).unwrap();
+        assert!(crate::bootstrap::valid_psk(&psk));
+        assert_eq!(s.psk(mac).unwrap().as_deref(), Some(psk.as_str()));
+        // A second call reuses the stored PSK.
+        assert_eq!(s.ensure_psk(mac).unwrap(), psk);
+        // IP lookup only returns the PSK for an approved device.
+        assert_eq!(s.approved_psk_for_ip("10.0.0.44").unwrap(), None);
+        s.approve(mac).unwrap();
+        assert_eq!(
+            s.approved_psk_for_ip("10.0.0.44").unwrap().as_deref(),
+            Some(psk.as_str())
+        );
+        assert_eq!(s.by_ip("10.0.0.44").unwrap().unwrap().mac, mac);
+    }
+
+    #[test]
+    fn invalid_stored_psk_is_replaced() {
+        let s = store();
+        let mac = [0x00, 0x00, 0x00, 0x00, 0x00, 0x45];
+        s.register(mac, Some("10.0.0.45"), None, None, None, "registered")
+            .unwrap();
+        s.db.lock()
+            .execute(
+                "UPDATE devices SET psk='bad key', approved=1 WHERE mac=?1",
+                params![&mac[..]],
+            )
+            .unwrap();
+        // The unusable row is hidden from lookups and regenerated on demand.
+        assert_eq!(s.psk(mac).unwrap(), None);
+        assert_eq!(s.approved_psk_for_ip("10.0.0.45").unwrap(), None);
+        let psk = s.ensure_psk(mac).unwrap();
+        assert!(crate::bootstrap::valid_psk(&psk));
+        assert_eq!(s.psk(mac).unwrap().as_deref(), Some(psk.as_str()));
+        assert_eq!(
+            s.approved_psk_for_ip("10.0.0.45").unwrap().as_deref(),
+            Some(psk.as_str())
+        );
     }
 }

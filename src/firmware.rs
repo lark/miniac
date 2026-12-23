@@ -305,6 +305,46 @@ pub struct FirmwareImage {
     pub hash: [u8; 16],
     pub stored_path: String,
     pub uploaded_at: u64,
+    pub kind: FirmwareKind,
+    /// Baseline versions a patch applies to (comma separated).
+    pub base_version: String,
+    /// Vendor build/inner version (Huawei `InnerVersion` / patch `baseVersion`).
+    pub inner_version: String,
+    /// Supported models from an image manifest; empty falls back to `model`.
+    pub models: Vec<String>,
+}
+
+impl FirmwareImage {
+    pub fn is_patch(&self) -> bool {
+        self.kind == FirmwareKind::Patch
+    }
+}
+
+/// Whether a patch image applies to an AP running `ap_version`.
+///
+/// Patch manifests list product versions (`V600R025C00SPC100`) while the
+/// header build version adds a suffix (`V600R025C00SPC100B330`); either form
+/// may be reported by the AP.
+pub fn patch_base_matches(img: &FirmwareImage, ap_version: &str) -> bool {
+    let ap = ap_version.trim_matches('\0').trim();
+    if ap.len() < 8 {
+        return false;
+    }
+    let ap_up = ap.to_ascii_uppercase();
+    let inner = img.inner_version.trim();
+    img.base_version
+        .split([',', '\n'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .chain(std::iter::once(inner))
+        .filter(|s| !s.is_empty())
+        .any(|base| {
+            let base_up = base.to_ascii_uppercase();
+            ap_up == base_up
+                || base_up.starts_with(&ap_up)
+                || (ap_up.starts_with(&base_up)
+                    && ap_up.as_bytes().get(base_up.len()) == Some(&b'B'))
+        })
 }
 
 /// Firmware container formats miniac recognizes on upload.
@@ -327,7 +367,17 @@ pub enum FirmwareFormat {
     /// header carries the build manifest as plain text: `sup_list` (hardware
     /// product id), `target` (model), and `[softver] ver` (software version).
     Ruijie,
+    /// Huawei AirEngine images: `.cc` system images carry the product version
+    /// at offset 8 (`V600R025C00SPC100`); `.pat` patches carry an 8-byte product
+    /// prefix at offset 7 plus a 16-byte build suffix at 0x20, and their own
+    /// patch version in the tail manifest (`patchVersion`). The product family
+    /// comes from the file name (`AirEngineX773_...` covers AirEngine 5773) and
+    /// the manifest `supportProduct` list when present.
+    Huawei,
 }
+
+/// Formats accepted by the upload endpoint, as listed in error messages.
+pub const SUPPORTED_FORMATS: &str = "h3c, tplink, ruijie and huawei";
 
 impl FirmwareFormat {
     /// Vendor tag used in the catalogue and on disk.
@@ -336,6 +386,32 @@ impl FirmwareFormat {
             FirmwareFormat::H3c => "h3c",
             FirmwareFormat::TpLink => "tplink",
             FirmwareFormat::Ruijie => "ruijie",
+            FirmwareFormat::Huawei => "huawei",
+        }
+    }
+}
+
+/// Whether an image is a complete system image or a delta patch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FirmwareKind {
+    #[default]
+    Full,
+    Patch,
+}
+
+impl FirmwareKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            FirmwareKind::Full => "full",
+            FirmwareKind::Patch => "patch",
+        }
+    }
+
+    pub fn parse(value: &str) -> Self {
+        if value.trim().eq_ignore_ascii_case("patch") {
+            FirmwareKind::Patch
+        } else {
+            FirmwareKind::Full
         }
     }
 }
@@ -351,6 +427,14 @@ pub struct ImageMeta {
     pub hw_version: String,
     /// Human-readable software version.
     pub version: String,
+    pub kind: FirmwareKind,
+    /// Baseline system versions a patch applies to (comma separated).
+    pub base_version: String,
+    /// Vendor build/inner version when the format carries one.
+    pub inner_version: String,
+    /// Explicit supported model list (Huawei JSON manifests); empty falls back
+    /// to `model`.
+    pub models: Vec<String>,
 }
 
 /// H3C image magic at offset 0.
@@ -367,9 +451,19 @@ const RUIJIE_RPM_MAGIC: [u8; 4] = [0xED, 0xAB, 0xEE, 0xDB];
 /// few KiB. Scanning that window avoids decompressing the payload.
 const RUIJIE_MANIFEST_SCAN: usize = 0x1000;
 
+/// Huawei `.cc` system image lead (`00 00 00 02`) and `.pat` patch lead
+/// (`RPG_PNF`), followed by a NUL-terminated version string.
+const HUAWEI_CC_MAGIC: [u8; 4] = [0x00, 0x00, 0x00, 0x02];
+const HUAWEI_CC_VERSION_OFF: usize = 8;
+const HUAWEI_PAT_MAGIC: &[u8] = b"RPG_PNF";
+const HUAWEI_PAT_VERSION_OFF: usize = 7;
+/// Version strings are short (`V600R025C00SPC100`, `...B330`); the rest of the
+/// header is binary.
+const HUAWEI_VERSION_MAX: usize = 64;
+
 /// Identify an image's format and pull vendor / model / hardware / version out
-/// of it. Returns `None` when neither supported format matches (the caller can
-/// still store the image with explicit metadata).
+/// of it. Returns `None` when no supported format matches (the caller can still
+/// store the image with explicit metadata).
 pub fn detect_image(file_name: &str, data: &[u8]) -> Option<ImageMeta> {
     if data.starts_with(&RUIJIE_RPM_MAGIC) {
         if let Some(meta) = ruijie_meta(data) {
@@ -390,9 +484,259 @@ pub fn detect_image(file_name: &str, data: &[u8]) -> Option<ImageMeta> {
             model: model.to_string(),
             hw_version: String::new(),
             version: version.to_string(),
+            kind: FirmwareKind::Full,
+            base_version: String::new(),
+            inner_version: String::new(),
+            models: Vec::new(),
         });
     }
+    if let Some(meta) = huawei_meta(file_name, data) {
+        return Some(meta);
+    }
     tplink_meta(file_name, data)
+}
+
+/// Huawei metadata: `.cc` is a full system image, `.pat` a patch. Both carry
+/// a header plus a JSON manifest near the tail (`version`, `patchVersion`,
+/// `supportProduct`); the product family comes from the file name prefix
+/// (`AirEngineX773` → `AirEngine 5773`).
+fn huawei_meta(file_name: &str, data: &[u8]) -> Option<ImageMeta> {
+    if data.starts_with(&HUAWEI_CC_MAGIC) {
+        huawei_cc_meta(file_name, data)
+    } else if data.starts_with(HUAWEI_PAT_MAGIC) {
+        huawei_pat_meta(file_name, data)
+    } else {
+        None
+    }
+}
+
+fn huawei_cc_meta(file_name: &str, data: &[u8]) -> Option<ImageMeta> {
+    let version = fixed_version(data, HUAWEI_CC_VERSION_OFF)
+        .or_else(|| huawei_tail_value(data, b"ProductVersion="))
+        .or_else(|| huawei_filename_version(file_name))?;
+    let inner_version = huawei_tail_value(data, b"InnerVersion=").unwrap_or_default();
+    let json = huawei_json(data);
+    let models = json.as_ref().map(huawei_json_models).unwrap_or_default();
+    let model = huawei_model(file_name)
+        .or_else(|| models.first().cloned())
+        .or_else(|| huawei_tail_value(data, b"FileName=").and_then(|n| huawei_model(&n)))?;
+    Some(ImageMeta {
+        format: FirmwareFormat::Huawei,
+        vendor: FirmwareFormat::Huawei.vendor().to_string(),
+        model,
+        hw_version: String::new(),
+        version,
+        kind: FirmwareKind::Full,
+        base_version: String::new(),
+        inner_version,
+        models,
+    })
+}
+
+fn huawei_pat_meta(file_name: &str, data: &[u8]) -> Option<ImageMeta> {
+    let json = huawei_json(data);
+    let version = json
+        .as_ref()
+        .and_then(|j| huawei_json_str(j, "patchVersion"))
+        .or_else(|| huawei_tail_value(data, b"patchVersion:"))
+        .or_else(|| huawei_filename_version(file_name))?;
+    let base_versions = json.as_ref().map(huawei_json_versions).unwrap_or_default();
+    let base_version = base_versions.join(",");
+    let inner_version = huawei_tail_value(data, b"baseVersion:")
+        .or_else(|| huawei_pat_header_base(data))
+        .unwrap_or_default();
+    let models = json.as_ref().map(huawei_json_models).unwrap_or_default();
+    let model = huawei_model(file_name)
+        .or_else(|| models.first().cloned())
+        .or_else(|| huawei_tail_value(data, b"FileName=").and_then(|n| huawei_model(&n)))?;
+    Some(ImageMeta {
+        format: FirmwareFormat::Huawei,
+        vendor: FirmwareFormat::Huawei.vendor().to_string(),
+        model,
+        hw_version: String::new(),
+        version,
+        kind: FirmwareKind::Patch,
+        base_version,
+        inner_version,
+        models,
+    })
+}
+
+/// NUL-terminated printable version at a fixed offset in a Huawei header.
+fn fixed_version(data: &[u8], off: usize) -> Option<String> {
+    let raw = data.get(off..off + HUAWEI_VERSION_MAX)?;
+    let end = raw.iter().position(|&b| b == 0)?;
+    let s = std::str::from_utf8(&raw[..end]).ok()?;
+    (is_huawei_version(s)).then(|| s.to_string())
+}
+
+fn is_huawei_version(s: &str) -> bool {
+    s.len() >= 8
+        && s.starts_with('V')
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+}
+
+/// `.pat` header baseline split into an 8-byte product prefix at offset 7 and
+/// a 16-byte build suffix at offset 0x20, e.g. `V600R025` + `C00SPC100B330`.
+fn huawei_pat_header_base(data: &[u8]) -> Option<String> {
+    let head = fixed_version(data, HUAWEI_PAT_VERSION_OFF)
+        .filter(|s| s.len() <= 8)
+        .or_else(|| fixed_version(data, HUAWEI_PAT_VERSION_OFF).filter(|s| s.len() > 8))?;
+    if head.len() > 8 {
+        return Some(head);
+    }
+    let suffix_raw = data.get(0x20..0x30)?;
+    let end = suffix_raw
+        .iter()
+        .position(|&b| b == 0)
+        .unwrap_or(suffix_raw.len());
+    let suffix = std::str::from_utf8(&suffix_raw[..end]).ok()?;
+    if suffix.is_empty()
+        || !suffix
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+    {
+        return None;
+    }
+    let combined = format!("{head}{suffix}");
+    is_huawei_version(&combined).then_some(combined)
+}
+
+/// Version extracted from a Huawei image file name the way the AP extracts
+/// its startup/patch version (`0x6b718`): last `V`/`v` up to `.` or end, must
+/// contain `R`/`r`.
+fn huawei_filename_version(file_name: &str) -> Option<String> {
+    let stem = file_name.rsplit('/').next()?;
+    let stem = stem.rsplit_once('.').map(|(s, _)| s).unwrap_or(stem);
+    let pos = stem.bytes().rposition(|b| b == b'V' || b == b'v')?;
+    let tail = &stem[pos..];
+    let end = tail.find('.').unwrap_or(tail.len());
+    let version = &tail[..end];
+    (is_huawei_version(version) && version.bytes().any(|b| b == b'R' || b == b'r'))
+        .then(|| version.to_string())
+}
+
+fn huawei_tail_window(data: &[u8]) -> &[u8] {
+    let window = 512 * 1024;
+    &data[data.len().saturating_sub(window)..]
+}
+
+fn huawei_tail_value(data: &[u8], key: &[u8]) -> Option<String> {
+    let tail = huawei_tail_window(data);
+    let at = tail.windows(key.len()).rposition(|w| w == key)? + key.len();
+    let rest = &tail[at..];
+    let rest = rest.strip_prefix(b" ").unwrap_or(rest);
+    let end = rest
+        .iter()
+        .position(|&b| matches!(b, 0 | b'\n' | b'\r' | b' ' | b'\t'))
+        .unwrap_or(rest.len());
+    let value = std::str::from_utf8(&rest[..end]).ok()?.trim();
+    (!value.is_empty()).then(|| value.to_string())
+}
+
+/// Parse the JSON manifest embedded near the tail of a Huawei image.
+fn huawei_json(data: &[u8]) -> Option<serde_json::Value> {
+    let tail = huawei_tail_window(data);
+    let text = String::from_utf8_lossy(tail);
+    for marker in ["\"supportProduct\"", "\"patchVersion\"", "\"version\""] {
+        let Some(mut idx) = text.rfind(marker) else {
+            continue;
+        };
+        while let Some(open) = text[..idx].rfind('{') {
+            if let Some(end) = json_object_end(&text[open..]) {
+                if let Ok(value) =
+                    serde_json::from_str::<serde_json::Value>(&text[open..open + end])
+                {
+                    if value.is_object()
+                        && (value.get("version").is_some()
+                            || value.get("patchVersion").is_some()
+                            || value.get("supportProduct").is_some())
+                    {
+                        return Some(value);
+                    }
+                }
+            }
+            if open == 0 {
+                break;
+            }
+            idx = open;
+        }
+    }
+    None
+}
+
+fn huawei_json_str(json: &serde_json::Value, key: &str) -> Option<String> {
+    let s = json.get(key)?.as_str()?.trim();
+    (!s.is_empty()).then(|| s.to_string())
+}
+
+fn huawei_json_versions(json: &serde_json::Value) -> Vec<String> {
+    let mut out = Vec::new();
+    match json.get("version") {
+        Some(serde_json::Value::String(s)) if !s.trim().is_empty() => {
+            out.push(s.trim().to_string())
+        }
+        Some(serde_json::Value::Array(items)) => {
+            for item in items {
+                if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    out.push(s.to_string());
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+fn huawei_json_models(json: &serde_json::Value) -> Vec<String> {
+    let mut out = Vec::new();
+    let Some(products) = json.get("supportProduct").and_then(|v| v.as_array()) else {
+        return out;
+    };
+    for product in products {
+        match product.get("model") {
+            Some(serde_json::Value::String(s)) => {
+                let s = s.trim();
+                if !s.is_empty() {
+                    out.push(s.to_string());
+                }
+            }
+            Some(serde_json::Value::Array(items)) => {
+                for item in items {
+                    if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                        out.push(s.to_string());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Map a Huawei image file name prefix to the model string the WTP reports.
+///
+/// `AirEngineX773` is the product family covering AirEngine 5773; other names
+/// keep their text with a space after `AirEngine` (`AirEngine5773-21` →
+/// `AirEngine 5773-21`).
+fn huawei_model(file_name: &str) -> Option<String> {
+    let stem = file_name.rsplit('/').next()?;
+    let prefix = stem.split(['_', '.']).next()?.trim();
+    if prefix.is_empty() {
+        return None;
+    }
+    if prefix.eq_ignore_ascii_case("AirEngineX773") {
+        return Some("AirEngine 5773".to_string());
+    }
+    let rest = prefix
+        .strip_prefix("AirEngine")
+        .or_else(|| prefix.strip_prefix("airengine"))?;
+    let rest = rest.trim();
+    if rest.is_empty() {
+        return None;
+    }
+    Some(format!("AirEngine {rest}"))
 }
 
 /// Software version string in an H3C header (see [`H3C_HEADER_LEN`]). The run
@@ -433,6 +777,10 @@ fn ruijie_meta(data: &[u8]) -> Option<ImageMeta> {
         // non-empty hardware version on both sides).
         hw_version: String::new(),
         version: manifest_section_value(head, b"[softver]", b"ver=").unwrap_or_default(),
+        kind: FirmwareKind::Full,
+        base_version: String::new(),
+        inner_version: String::new(),
+        models: Vec::new(),
     })
 }
 
@@ -493,6 +841,10 @@ fn tplink_meta(file_name: &str, data: &[u8]) -> Option<ImageMeta> {
         model: String::new(),
         hw_version: String::new(),
         version: String::new(),
+        kind: FirmwareKind::Full,
+        base_version: String::new(),
+        inner_version: String::new(),
+        models: Vec::new(),
     });
     if let Some(content) = content {
         meta.version = content.version;
@@ -653,6 +1005,10 @@ fn tplink_name_meta(file_name: &str) -> Option<ImageMeta> {
         model: parts[..hw_pos].join("_"),
         hw_version: parts[hw_pos][1..].to_string(),
         version,
+        kind: FirmwareKind::Full,
+        base_version: String::new(),
+        inner_version: String::new(),
+        models: Vec::new(),
     })
 }
 
@@ -727,10 +1083,27 @@ impl FirmwareStore {
         file_name: &str,
         data: &[u8],
     ) -> Result<FirmwareImage> {
-        let version = detect_image(file_name, data)
-            .map(|m| m.version)
-            .unwrap_or_default();
-        self.store(vendor, model, hw_version, &version, file_name, data)
+        let meta = detect_image(file_name, data);
+        let version = meta.as_ref().map(|m| m.version.as_str()).unwrap_or("");
+        let kind = meta.as_ref().map(|m| m.kind).unwrap_or(FirmwareKind::Full);
+        let base_version = meta.as_ref().map(|m| m.base_version.as_str()).unwrap_or("");
+        let inner_version = meta
+            .as_ref()
+            .map(|m| m.inner_version.as_str())
+            .unwrap_or("");
+        let models = meta.as_ref().map(|m| m.models.clone()).unwrap_or_default();
+        self.store(
+            vendor,
+            model,
+            hw_version,
+            version,
+            file_name,
+            data,
+            kind,
+            base_version,
+            inner_version,
+            &models,
+        )
     }
 
     /// Store an upload, filling vendor / model / hardware from the detected
@@ -753,19 +1126,52 @@ impl FirmwareStore {
                 None => found.unwrap_or_default().to_string(),
             }
         };
+        let model_given = model.map(str::trim).is_some_and(|s| !s.is_empty());
         let vendor = pick(vendor, detected.as_ref().map(|m| m.vendor.as_str()));
         let model = pick(model, detected.as_ref().map(|m| m.model.as_str()));
         let hw_version = pick(hw_version, detected.as_ref().map(|m| m.hw_version.as_str()));
         if vendor.trim().is_empty() || model.trim().is_empty() {
             return Err(anyhow!(
-                "unrecognized firmware '{file_name}': supported formats are h3c and tplink; \
+                "unrecognized firmware '{file_name}': supported formats are {SUPPORTED_FORMATS}; \
                  fill vendor/model to store it explicitly"
             ));
         }
-        let version = detected.map(|m| m.version).unwrap_or_default();
-        self.store(&vendor, &model, &hw_version, &version, file_name, data)
+        let version = detected.as_ref().map(|m| m.version.as_str()).unwrap_or("");
+        let kind = detected
+            .as_ref()
+            .map(|m| m.kind)
+            .unwrap_or(FirmwareKind::Full);
+        let base_version = detected
+            .as_ref()
+            .map(|m| m.base_version.as_str())
+            .unwrap_or("");
+        let inner_version = detected
+            .as_ref()
+            .map(|m| m.inner_version.as_str())
+            .unwrap_or("");
+        let models = if model_given {
+            Vec::new()
+        } else {
+            detected
+                .as_ref()
+                .map(|m| m.models.clone())
+                .unwrap_or_default()
+        };
+        self.store(
+            &vendor,
+            &model,
+            &hw_version,
+            version,
+            file_name,
+            data,
+            kind,
+            base_version,
+            inner_version,
+            &models,
+        )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn store(
         &self,
         vendor: &str,
@@ -774,6 +1180,10 @@ impl FirmwareStore {
         version: &str,
         file_name: &str,
         data: &[u8],
+        kind: FirmwareKind,
+        base_version: &str,
+        inner_version: &str,
+        models: &[String],
     ) -> Result<FirmwareImage> {
         for (label, value) in [
             ("vendor", vendor),
@@ -781,15 +1191,22 @@ impl FirmwareStore {
             ("hw_version", hw_version),
             ("file name", file_name),
         ] {
-            if value.contains(['/', '\\']) || value == ".." {
+            if value.contains(['/', '\\']) || value.contains("..") {
                 return Err(anyhow!("invalid {label} '{value}'"));
+            }
+            if label == "file name" && value.len() > 120 {
+                return Err(anyhow!("file name too long: '{value}'"));
             }
         }
         let hash = md5_of(data);
         // H3C images name no hardware revision; `any` keeps the on-disk layout
         // uniform while the catalog row stays empty so the model matches every
         // revision.
-        let hw_dir = if hw_version.is_empty() { "any" } else { hw_version };
+        let hw_dir = if hw_version.is_empty() {
+            "any"
+        } else {
+            hw_version
+        };
         let stored_path = format!("{vendor}/{model}/{hw_dir}/{file_name}");
         let abs = self.abs_path(&stored_path);
         if let Some(parent) = abs.parent() {
@@ -797,6 +1214,7 @@ impl FirmwareStore {
         }
         fs::write(&abs, data).context("write firmware image")?;
 
+        let models_text = models.join("\n");
         let now = now_unix() as i64;
         let conn = self.db.lock();
         let existing = conn
@@ -809,17 +1227,43 @@ impl FirmwareStore {
         let id = match existing {
             Some(rid) => {
                 conn.execute(
-                    "UPDATE firmware_images SET size=?2, hash=?3, stored_path=?4, uploaded_at=?5, version=?6
+                    "UPDATE firmware_images SET size=?2, hash=?3, stored_path=?4, uploaded_at=?5,
+                     version=?6, kind=?7, base_version=?8, inner_version=?9, models=?10
                      WHERE id=?1",
-                    params![rid, data.len() as i64, &hash[..], stored_path, now, version],
+                    params![
+                        rid,
+                        data.len() as i64,
+                        &hash[..],
+                        stored_path,
+                        now,
+                        version,
+                        kind.as_str(),
+                        base_version,
+                        inner_version,
+                        models_text
+                    ],
                 )?;
                 rid
             }
             None => {
                 conn.execute(
-                    "INSERT INTO firmware_images (vendor,model,hw_version,file_name,size,hash,stored_path,uploaded_at,version)
-                     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
-                    params![vendor, model, hw_version, file_name, data.len() as i64, &hash[..], stored_path, now, version],
+                    "INSERT INTO firmware_images (vendor,model,hw_version,file_name,size,hash,stored_path,uploaded_at,version,kind,base_version,inner_version,models)
+                     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
+                    params![
+                        vendor,
+                        model,
+                        hw_version,
+                        file_name,
+                        data.len() as i64,
+                        &hash[..],
+                        stored_path,
+                        now,
+                        version,
+                        kind.as_str(),
+                        base_version,
+                        inner_version,
+                        models_text
+                    ],
                 )?;
                 conn.last_insert_rowid()
             }
@@ -832,7 +1276,8 @@ impl FirmwareStore {
     pub fn list_images(&self) -> Result<Vec<FirmwareImage>> {
         let conn = self.db.lock();
         let mut stmt = conn.prepare(
-            "SELECT id,vendor,model,hw_version,version,file_name,size,hash,stored_path,uploaded_at
+            "SELECT id,vendor,model,hw_version,version,file_name,size,hash,stored_path,uploaded_at,
+             kind,base_version,inner_version,models
              FROM firmware_images ORDER BY vendor, model, hw_version",
         )?;
         let rows = stmt.query_map([], row_to_image)?;
@@ -845,7 +1290,8 @@ impl FirmwareStore {
         let conn = self.db.lock();
         let img = conn
             .query_row(
-                "SELECT id,vendor,model,hw_version,version,file_name,size,hash,stored_path,uploaded_at
+                "SELECT id,vendor,model,hw_version,version,file_name,size,hash,stored_path,uploaded_at,
+                 kind,base_version,inner_version,models
                  FROM firmware_images WHERE id=?1",
                 params![id],
                 row_to_image,
@@ -884,6 +1330,18 @@ impl FirmwareStore {
         {
             return Ok(Some(img.clone()));
         }
+        // Huawei identifies the image by software version, not file name; match
+        // the version before falling back to vendor/model selection.
+        let requested = requested.trim_matches('\0').trim();
+        if !requested.is_empty() {
+            if let Some(img) = images
+                .iter()
+                .filter(|i| i.version.eq_ignore_ascii_case(requested))
+                .max_by_key(|i| i.uploaded_at)
+            {
+                return Ok(Some(img.clone()));
+            }
+        }
         if vendor.is_empty() || model.is_empty() {
             return Ok(None);
         }
@@ -891,16 +1349,49 @@ impl FirmwareStore {
             .into_iter()
             .filter(|i| {
                 i.vendor.eq_ignore_ascii_case(vendor)
-                    && i.model.eq_ignore_ascii_case(model)
+                    && image_model_matches(i, model)
                     // An image that names no hardware revision applies to every
                     // one of its model's revisions; otherwise both sides must
                     // agree (when the device's revision is known).
                     && (i.hw_version.is_empty()
                         || hw_version.is_empty()
                         || i.hw_version.eq_ignore_ascii_case(hw_version))
+                    // Patches require a matching baseline and are selected by
+                    // explicit version; the implicit fallback picks full images.
+                    && i.kind == FirmwareKind::Full
             })
             .max_by_key(|i| i.uploaded_at))
     }
+}
+
+fn image_model_matches(image: &FirmwareImage, device_model: &str) -> bool {
+    if image.models.is_empty() {
+        return model_matches(&image.model, device_model);
+    }
+    image.models.iter().any(|m| model_matches(m, device_model))
+}
+
+/// Whether a catalogued image model covers the device's reported model.
+///
+/// Exact case-insensitive equality wins; otherwise a whitespace-free prefix
+/// followed by a separator matches so a family image (`AirEngine 5773`) covers
+/// its variants (`AirEngine 5773-21`).
+fn model_matches(image: &str, device: &str) -> bool {
+    if image.eq_ignore_ascii_case(device) {
+        return true;
+    }
+    let norm = |s: &str| -> String {
+        s.chars()
+            .filter(|c| !c.is_whitespace())
+            .map(|c| c.to_ascii_uppercase())
+            .collect()
+    };
+    let (a, b) = (norm(image), norm(device));
+    let extends = |short: &str, long: &str| -> bool {
+        long.starts_with(short)
+            && (long.len() == short.len() || matches!(long.as_bytes()[short.len()], b'-' | b'_'))
+    };
+    !a.is_empty() && !b.is_empty() && (extends(&a, &b) || extends(&b, &a))
 }
 
 fn md5_of(data: &[u8]) -> [u8; 16] {
@@ -918,6 +1409,8 @@ fn row_to_image(r: &rusqlite::Row) -> rusqlite::Result<FirmwareImage> {
     if hash.len() == 16 {
         h.copy_from_slice(&hash);
     }
+    let kind: String = r.get(10)?;
+    let models: String = r.get(13)?;
     Ok(FirmwareImage {
         id: r.get(0)?,
         vendor: r.get(1)?,
@@ -929,6 +1422,15 @@ fn row_to_image(r: &rusqlite::Row) -> rusqlite::Result<FirmwareImage> {
         hash: h,
         stored_path: r.get(8)?,
         uploaded_at: r.get::<_, i64>(9)? as u64,
+        kind: FirmwareKind::parse(&kind),
+        base_version: r.get(11)?,
+        inner_version: r.get(12)?,
+        models: models
+            .lines()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect(),
     })
 }
 
@@ -949,6 +1451,8 @@ pub enum UpgradeCmd {
         /// Catalogue software version; Ruijie announces it in the Image
         /// Identifier (type 1) so the WTP can compare it with its running one.
         version: String,
+        kind: FirmwareKind,
+        base_version: String,
     },
 }
 
@@ -1326,7 +1830,13 @@ mod tests {
             .save_upload("mystery.bin", b"junk", None, None, None)
             .is_err());
         let img = s
-            .save_upload("mystery.bin", b"junk", Some("acme"), Some("x1"), Some("1.0"))
+            .save_upload(
+                "mystery.bin",
+                b"junk",
+                Some("acme"),
+                Some("x1"),
+                Some("1.0"),
+            )
             .unwrap();
         assert_eq!(img.stored_path, "acme/x1/1.0/mystery.bin");
         assert_eq!(img.version, "");
@@ -1357,6 +1867,8 @@ mod tests {
                 image: vec![],
                 name: "fw.bin".to_string(),
                 version: "1.0".to_string(),
+                kind: FirmwareKind::Full,
+                base_version: String::new(),
             }
         )); // no live session
 
@@ -1369,6 +1881,8 @@ mod tests {
                 image: vec![1, 2, 3],
                 name: "fw.bin".to_string(),
                 version: "1.0".to_string(),
+                kind: FirmwareKind::Full,
+                base_version: String::new(),
             }
         ));
         match rx.blocking_recv() {
@@ -1376,10 +1890,14 @@ mod tests {
                 image,
                 name,
                 version,
+                kind,
+                base_version,
             }) => {
                 assert_eq!(image, vec![1, 2, 3]);
                 assert_eq!(name, "fw.bin");
                 assert_eq!(version, "1.0");
+                assert_eq!(kind, FirmwareKind::Full);
+                assert!(base_version.is_empty());
             }
             _ => panic!("expected Start command"),
         }
@@ -1394,5 +1912,104 @@ mod tests {
         assert!(policy.update_on_join());
         // A fresh instance (a restart) reads the stored value back.
         assert!(FirmwarePolicy::new(db).unwrap().update_on_join());
+    }
+
+    #[test]
+    fn huawei_cc_and_pat_images_are_detected() {
+        let mut cc = vec![0u8; 0x100];
+        cc[..4].copy_from_slice(&HUAWEI_CC_MAGIC);
+        cc[HUAWEI_CC_VERSION_OFF..HUAWEI_CC_VERSION_OFF + 17].copy_from_slice(b"V600R025C00SPC100");
+        let meta = detect_image("AirEngineX773_V600R025C00SPC100.cc", &cc).unwrap();
+        assert_eq!(meta.format, FirmwareFormat::Huawei);
+        assert_eq!(meta.vendor, "huawei");
+        assert_eq!(meta.model, "AirEngine 5773");
+        assert_eq!(meta.version, "V600R025C00SPC100");
+        assert_eq!(meta.kind, FirmwareKind::Full);
+
+        let mut pat = vec![0u8; 0x100];
+        pat[..HUAWEI_PAT_MAGIC.len()].copy_from_slice(HUAWEI_PAT_MAGIC);
+        pat[HUAWEI_PAT_VERSION_OFF..HUAWEI_PAT_VERSION_OFF + 21]
+            .copy_from_slice(b"V600R025C00SPC100B330");
+        let meta = detect_image("AirEngineX773_V600R025C00SPH001.pat", &pat).unwrap();
+        assert_eq!(meta.format, FirmwareFormat::Huawei);
+        assert_eq!(meta.model, "AirEngine 5773");
+        assert_eq!(meta.version, "V600R025C00SPH001");
+        assert_eq!(meta.kind, FirmwareKind::Patch);
+        assert_eq!(meta.inner_version, "V600R025C00SPC100B330");
+
+        // A family image matches the concrete model variants the WTP reports.
+        assert!(model_matches("AirEngine 5773", "AirEngine 5773-21"));
+        assert!(!model_matches("AirEngine 5773", "AirEngine 5773X"));
+        assert!(!model_matches("AirEngine 5773", "AirEngine 6776"));
+        // Malformed headers are rejected.
+        let mut bad = cc.clone();
+        bad[HUAWEI_CC_VERSION_OFF] = b'X';
+        assert!(detect_image("AirEngineX773_bad.cc", &bad).is_none());
+    }
+
+    #[test]
+    fn huawei_manifest_and_split_patch_header_are_parsed() {
+        // Real .pat layout: 8-byte product prefix at 0x07, 16-byte build suffix
+        // at 0x20, plus a tail manifest with base versions and support models.
+        let mut pat = vec![0u8; 0x4000];
+        pat[..HUAWEI_PAT_MAGIC.len()].copy_from_slice(HUAWEI_PAT_MAGIC);
+        pat[7..15].copy_from_slice(b"V600R025");
+        pat[0x20..0x2d].copy_from_slice(b"C00SPC100B330");
+        let manifest = br#"{
+    "version": ["V600R025C00SPC100"],
+    "patchVersion": "V600R025C00SPH001",
+    "patchType": "PAT",
+    "supportProduct": [
+        {"series": "AirEngine 5700", "model": ["AirEngine 5773-21", "AirEngine 5573-21"]}
+    ]
+}"#;
+        pat[0x3000..0x3000 + manifest.len()].copy_from_slice(manifest);
+        let meta = detect_image("AirEngineX773_V600R025C00SPH001.pat", &pat).unwrap();
+        assert_eq!(meta.kind, FirmwareKind::Patch);
+        assert_eq!(meta.version, "V600R025C00SPH001");
+        assert_eq!(meta.base_version, "V600R025C00SPC100");
+        assert_eq!(meta.inner_version, "V600R025C00SPC100B330");
+        assert_eq!(
+            meta.models,
+            vec![
+                "AirEngine 5773-21".to_string(),
+                "AirEngine 5573-21".to_string()
+            ]
+        );
+
+        // The .cc manifest carries the inner version and model list too.
+        let mut cc = vec![0u8; 0x4000];
+        cc[..4].copy_from_slice(&HUAWEI_CC_MAGIC);
+        cc[8..25].copy_from_slice(b"V600R025C00SPC100");
+        let text = b"ProductVersion=V600R025C00SPC100\nInnerVersion=V600R025C00SPC100B330\n";
+        cc[0x2000..0x2000 + text.len()].copy_from_slice(text);
+        let meta = detect_image("AirEngineX773_V600R025C00SPC100.cc", &cc).unwrap();
+        assert_eq!(meta.kind, FirmwareKind::Full);
+        assert_eq!(meta.version, "V600R025C00SPC100");
+        assert_eq!(meta.inner_version, "V600R025C00SPC100B330");
+    }
+
+    #[test]
+    fn huawei_patch_matches_base_or_inner_version() {
+        let img = FirmwareImage {
+            id: 1,
+            vendor: "huawei".into(),
+            model: "AirEngine 5773".into(),
+            hw_version: String::new(),
+            version: "V600R025C00SPH001".into(),
+            file_name: "AirEngineX773_V600R025C00SPH001.pat".into(),
+            size: 0,
+            hash: [0; 16],
+            stored_path: String::new(),
+            uploaded_at: 0,
+            kind: FirmwareKind::Patch,
+            base_version: "V600R025C00SPC100".into(),
+            inner_version: "V600R025C00SPC100B330".into(),
+            models: Vec::new(),
+        };
+        assert!(patch_base_matches(&img, "V600R025C00SPC100"));
+        assert!(patch_base_matches(&img, "V600R025C00SPC100B330"));
+        assert!(!patch_base_matches(&img, "V600R025C00SPC200"));
+        assert!(!patch_base_matches(&img, ""));
     }
 }

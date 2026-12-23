@@ -512,6 +512,37 @@ tplink | ap-ft-sae | | pmf.required | native | fixture |
         assert!(ruijie.members[0]
             .reasons
             .contains(&ReasonCode::TierNotMet(Feature::FtPsk)));
+
+        // Huawei: WCTRL carries 11k/11v/11r and band steering; the security
+        // selectors and roaming tiers are now reachable.
+        let t0 = intent(Tier::T0Baseline, SsidSecurity::Psk, Pmf::Capable);
+        let hw = plan_fleet(
+            &r,
+            &t0,
+            FleetMode::BestEffort,
+            &[member(1, "huawei", "AirEngine 5773")],
+        );
+        assert!(hw.members[0].eligible);
+        assert_eq!(hw.members[0].trigger, Some(Feature::BtmApLocal));
+
+        let hw_t1 = plan_fleet(
+            &r,
+            &t1,
+            FleetMode::BestEffort,
+            &[member(1, "huawei", "AirEngine 5773")],
+        );
+        assert!(hw_t1.members[0].eligible);
+        assert_eq!(hw_t1.members[0].trigger, Some(Feature::BtmApLocal));
+
+        let t3 = intent(Tier::T3Enterprise, SsidSecurity::Eap, Pmf::Capable);
+        let hw_t3 = plan_fleet(
+            &r,
+            &t3,
+            FleetMode::BestEffort,
+            &[member(1, "huawei", "AirEngine 5773")],
+        );
+        assert!(hw_t3.members[0].eligible);
+        assert_eq!(hw_t3.members[0].trigger, Some(Feature::BtmApLocal));
     }
 
     #[test]

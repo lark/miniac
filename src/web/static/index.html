@@ -439,6 +439,7 @@ const I18N={
   'card.devmgmt':'设备管理','ph.searchAp':'搜索 AP 备注 / MAC','opt.allStates':'全部状态','opt.approved':'已确认','opt.pending':'待确认',
   'btn.reset':'重启','btn.disable':'停用','btn.upgrade':'更新固件','btn.led':'LED',
   'led.onTip':'当前 LED 已开，点击关闭','led.offTip':'当前 LED 已关，点击打开','led.unknownTip':'LED 状态未知，点击打开',
+  'led.unsupported':'该型号不支持 LED 控制',
   'card.fwupload':'上传固件','ph.vendor':'厂商（留空自动识别）','ph.model':'型号（留空自动识别）','ph.hw':'硬件版本（留空自动识别）','btn.upload':'上传',
   'card.fwlist':'镜像列表','empty.fw':'暂无镜像',
   'th.fwPath':'路径','th.fwVersion':'版本','th.fwSize':'大小','th.fwMd5':'MD5','th.fwUploaded':'上传时间',
@@ -556,6 +557,7 @@ const I18N={
   'card.devmgmt':'Device Management','ph.searchAp':'Search AP name / MAC','opt.allStates':'All states','opt.approved':'Approved','opt.pending':'Pending',
   'btn.reset':'Reboot','btn.disable':'Disable','btn.upgrade':'Upgrade Firmware','btn.led':'LED',
   'led.onTip':'LED is on; click to turn it off','led.offTip':'LED is off; click to turn it on','led.unknownTip':'LED state unknown; click to turn it on',
+  'led.unsupported':'LED control is not supported on this model',
   'card.fwupload':'Upload Firmware','ph.vendor':'vendor (auto-detected when blank)','ph.model':'model (auto-detected when blank)','ph.hw':'hw_version (auto-detected when blank)','btn.upload':'Upload',
   'card.fwlist':'Image List','empty.fw':'No images',
   'th.fwPath':'Path','th.fwVersion':'Version','th.fwSize':'Size','th.fwMd5':'MD5','th.fwUploaded':'Uploaded',
@@ -1293,7 +1295,7 @@ async function approve(mac){ try{await api(`/api/devices/${mac}/approve`,{method
 /* ---------- device management ---------- */
 /* Vendors whose over-CAPWAP upgrade path miniac already speaks. Anything else
    (unknown or not yet adapted) keeps the button disabled with a reason. */
-const FW_ADAPTED=['h3c','tp-link','tplink','ruijie'];
+const FW_ADAPTED=['h3c','huawei','tp-link','tplink','ruijie'];
 const FW_UNSUPPORTED=[]; // known to refuse CAPWAP upgrades; empty until one is found
 const normVendor=(v)=>(v||'').trim().toLowerCase();
 /* Devices carry the family label ("tp-link") while images carry the detected
@@ -1301,14 +1303,36 @@ const normVendor=(v)=>(v||'').trim().toLowerCase();
 const vendorKey=(v)=>{const s=normVendor(v);return s==='tp-link'?'tplink':s;};
 /* Display spelling of a vendor key: the wire value is lowercase ("h3c",
    "tp-link"), the UI shows the product name. */
-const vendorLabel=(v)=>{const k=vendorKey(v);return k==='h3c'?'H3C':k==='tplink'?'TP-Link':k==='ruijie'?'Ruijie':(v||'—');};
-/* Mirrors FirmwareStore::select_for_wtp: vendor/model must match, and an image
-   without a hardware revision applies to every revision of that model. */
+const vendorLabel=(v)=>{const k=vendorKey(v);return k==='h3c'?'H3C':k==='huawei'?'Huawei':k==='tplink'?'TP-Link':k==='ruijie'?'Ruijie':(v||'—');};
+/* Mirrors FirmwareStore::model_matches: whitespace-insensitive prefix match at
+   a '-'/'_' model variant boundary. */
+function fwModelMatch(f, model){
+  const ms=(Array.isArray(f.models)&&f.models.length)?f.models:[f.model];
+  const norm=s=>String(s||'').replace(/\s+/g,'').toUpperCase();
+  const b=norm(model); if(!b) return false;
+  return ms.some(m=>{const a=norm(m); if(!a) return false; if(a===b) return true;
+    const ext=(s,l)=>l.startsWith(s)&&(l.length===s.length||l[s.length]==='-'||l[s.length]==='_');
+    return ext(a,b)||ext(b,a);});
+}
+/* Huawei patches list product baselines while the header carries a build
+   suffix; accept either form, mirroring firmware::patch_base_matches. */
+function patchBaseMatch(f, cur){
+  const ap=String(cur||'').replace(/\0/g,'').trim(); if(ap.length<8) return false;
+  const bases=String(f.base_version||'').split(/[,\n]/).map(s=>s.trim())
+    .concat([String(f.inner_version||'').trim()]).filter(Boolean);
+  return bases.some(b=>{const apu=ap.toUpperCase(), bu=b.toUpperCase();
+    return apu===bu||bu.startsWith(apu)||(apu.startsWith(bu)&&apu[bu.length]==='B');});
+}
+/* Mirrors FirmwareStore::select_for_wtp: vendor/model must match, an image
+   without a hardware revision applies to every revision of that model, and a
+   Huawei patch is offered only when its baseline matches the running image. */
 function fwImagesFor(d){
   const vendor=vendorKey(d.vendor), model=(d.model||'').toLowerCase(), hw=(d.hw_version||'').toLowerCase();
-  return DB.firmware.filter(f=>vendorKey(f.vendor)===vendor&&(f.model||'').toLowerCase()===model
-      &&(!f.hw_version||!hw||f.hw_version.toLowerCase()===hw))
-    .sort((a,b)=>b.uploaded_at-a.uploaded_at);
+  return DB.firmware.filter(f=>vendorKey(f.vendor)===vendor
+      &&((Array.isArray(f.models)&&f.models.length)?fwModelMatch(f,d.model):(f.model||'').toLowerCase()===model)
+      &&(!f.hw_version||!hw||f.hw_version.toLowerCase()===hw)
+      &&(f.kind!=='patch'||(vendor==='huawei'&&patchBaseMatch(f,d.sw_version))))
+    .sort((a,b)=>((a.kind==='patch'?0:1)-(b.kind==='patch'?0:1))||(b.uploaded_at-a.uploaded_at));
 }
 /* Compare the dotted numeric prefix of two version strings; null unless both
    sides have one. Image labels carry a build suffix ("1.0.6 Build 20200311"),
@@ -1343,7 +1367,7 @@ async function renderDevmgmt(){
       : `<button class="btn ghost sm" onclick="editDevice('${esc(d.mac)}')">${t('btn.edit')}</button>
          <button class="btn ghost sm" onclick="resetAp('${esc(d.mac)}')">${t('btn.reset')}</button>
          <button class="btn ghost sm" onclick="disableAp('${esc(d.mac)}')">${t('btn.disable')}</button>
-         <button class="btn ghost sm ledtog ${d.led_on===true?'on':d.led_on===false?'off':'unk'}" onclick="ledToggle('${esc(d.mac)}')" title="${esc(t(d.led_on===true?'led.onTip':d.led_on===false?'led.offTip':'led.unknownTip'))}"><i></i>${t('btn.led')}</button>
+         <button class="btn ghost sm ledtog ${d.led_on===true?'on':d.led_on===false?'off':'unk'}" onclick="ledToggle('${esc(d.mac)}')" ${d.led_supported===false?'disabled':''} title="${esc(t(d.led_supported===false?'led.unsupported':d.led_on===true?'led.onTip':d.led_on===false?'led.offTip':'led.unknownTip'))}"><i></i>${t('btn.led')}</button>
          ${upgradeBtn(d)}`;
     return `<tr><td>${esc(d.name||'—')}</td><td>${esc(vendorLabel(d.vendor))}</td><td>${esc(d.model||'—')}</td><td class="mono">${esc(d.mac)}</td>
       <td>${esc(d.hw_version||'—')}</td><td>${esc(d.sw_version||'—')}</td>
@@ -1357,8 +1381,9 @@ async function renderDevmgmt(){
 async function renderFirmware(){
   await loadFirmware();
   $('fw-rows').innerHTML=DB.firmware.map(f=>{const h=esc(f.hash||'');
+    const kind=f.kind==='patch'?` <span class="pill">patch${f.base_version?' · '+esc(f.base_version):''}</span>`:'';
     return `<tr><td class="mono">${esc(f.stored_path)}</td>
-    <td class="mono">${esc(f.version||'—')}</td>
+    <td class="mono">${esc(f.version||'—')}${kind}</td>
     <td>${(f.size/1024).toFixed(1)} KiB</td><td class="mono"><span class="hash" data-hash="${h}" title="${h} — ${t('tip.md5Copy')}" onclick="copyHash(this)">${h}</span></td>
     <td>${fmtTime(f.uploaded_at)}</td></tr>`;}).join('') || `<tr><td colspan="5" class="muted">${t('empty.fw')}</td></tr>`;
 }
@@ -1395,7 +1420,7 @@ function upgradeDialog(mac){
   // so a same/lower verdict stays unknown there and no prompt is raised.
   const known=imgs.filter(f=>verCmp(f.version,cur)!=null);
   const hasNewer=known.some(f=>verCmp(f.version,cur)>0);
-  const opts=imgs.map(f=>`<option value="${f.id}">${esc(f.stored_path)}${f.version?' — '+esc(f.version):''}</option>`).join('');
+  const opts=imgs.map(f=>`<option value="${f.id}">${f.kind==='patch'?'[patch] ':''}${esc(f.stored_path)}${f.version?' — '+esc(f.version):''}${f.kind==='patch'&&f.base_version?' (base '+esc(f.base_version)+')':''}</option>`).join('');
   const warn=known.length&&!hasNewer?`<div class="hint" style="color:var(--warn)">${t('fw.onlySameOrLower')}</div>`:'';
   openModal(t('modal.upgrade'),t('modal.upgradeSub',{mac:esc(APNAME(mac))}),
     `<div class="field"><label>${t('fw.current')}</label><div class="mono">${esc(cur||'—')}</div></div>

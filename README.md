@@ -17,6 +17,7 @@ models and vendors are experimental unless noted otherwise.
 | TP-Link | TL-7AP3602HI / TL-7AP5100HI / TL-7AP5102HI (dms) | Experimental |
 | Ruijie | RG-AP120-A | Experimental |
 | Ruijie | RG-AP1920 | Experimental |
+| Huawei | AirEngine 5773 | Experimental (PSK DTLS onboarding) |
 
 Other models from these vendors supporting FIT mode may work but have not been
 verified.
@@ -26,9 +27,11 @@ verified.
 - CAPWAP discovery over broadcast and unicast, plus a stage-1 discovery helper
   (UDP 10087, enabled by default) for APs that bootstrap before they have an
   address
-- DTLS control channel with static-RSA cipher suites, automatic per-vendor
-  identity selection and out-of-box default certificates
-- Vendor-aware framing and private message elements: RFC 5415, H3C, TP-Link and Ruijie
+- DTLS control channel with certificate or PSK cipher suites, automatic
+  per-vendor identity selection, out-of-box default certificates, and
+  automatic per-device PSK onboarding for Huawei AirEngine APs
+- Vendor-aware framing and private message elements: RFC 5415, H3C, TP-Link,
+  Ruijie and Huawei
 - WLAN and radio configuration with AC-wide templates, per-SSID deployment
   scope (all APs or an experience tier), per-AP overrides, and enterprise
   (802.1X) policies with built-in or external RADIUS, gated by each AP's
@@ -36,8 +39,9 @@ verified.
 - Global roaming policy (802.11k/v/r, band steering, RSSI steering) with a
   per-AP capability preview, pushed through each vendor's own settings where
   supported
-- Firmware upload and upgrade (H3C, TP-Link and Ruijie image formats)
+- Firmware upload and upgrade (H3C, TP-Link, Ruijie and Huawei image formats)
 - Client station tracking, forced disconnect, AP reset/disable and LED control
+  (where supported)
 - Embedded web UI and REST API: loopback-only plaintext HTTP, optional HTTPS,
   and session-cookie authentication enforced whenever the UI is off-loopback
 - Built-in 802.1X authenticator: PEAPv0/MS-CHAPv2, EAP-TLS and
@@ -184,6 +188,52 @@ Notes:
 - dnsmasq needs root (or `CAP_NET_BIND_SERVICE`) for UDP 67. MiniAC itself
   needs no privileges for the CAPWAP control port (UDP 5246).
 
+## Huawei AirEngine APs
+
+Huawei AirEngine support is experimental and has not been verified on hardware.
+AirEngine APs validate the AC certificate on their certificate DTLS path, and
+they do not trust miniac's self-signed identity. MiniAC therefore onboards each
+Huawei AP with a per-device PSK:
+
+1. Put the AP in FIT mode and make the AC reachable through CAPWAP discovery
+   (broadcast/unicast, or the DHCP discovery options used by your AP; see
+   [WTP DHCP with dnsmasq](#wtp-dhcp-with-dnsmasq)).
+2. On first contact the AP joins over a plaintext CAPWAP control channel. It
+   appears as pending in the web UI, and its Join is refused until you click
+   Approve. The AP retries automatically; no PSK or certificate has to be
+   configured by hand.
+3. After approval, the AP's next plaintext Join receives a generated per-device
+   PSK in the Change State Event Response. MiniAC then resets the AP. The AP
+   reboots automatically and reconnects using PSK DTLS
+   (`PSK-AES128-GCM-SHA256`). The PSK is stored with the device record and
+   reused on later connections.
+
+Notes and limitations:
+
+- Do not factory-reset an onboarded AP while miniac still holds its PSK record:
+  miniac will expect PSK DTLS, and there is no automated recovery or UI action
+  to clear the stored PSK yet.
+- LED control is not supported for Huawei APs; the web UI disables the LED
+  button for them.
+- WLANs (open, PSK, WPA3 and 802.1X) are pushed through the standard IEEE
+  802.11 WLAN Configuration Request. Enterprise WLANs also use Huawei private
+  configuration message 0x0007DB81 (element 37) carrying YANG path/value
+  records; the operation bitmask, per-radio/WLAN profile instance names and the
+  RADIUS group -> AAA domain -> NAC authentication profile -> VAP binding chain
+  follow the AirEngine 5773 YANG models. RADIUS `auth_server` must resolve to
+  IPv4 (hostnames are resolved, IPv6 is rejected).
+- Per-VAP roaming settings are pushed as WCTRL private TLVs nested in element
+  37 (CAPWAP 0x0033DD01): 802.11k (`0x2ED`), 802.11v (`0x2EE`), 802.11r FT
+  over-air/over-DS (`0x280`) and band steering (`0x238`). Per-radio WCTRL TLVs
+  under message type 7 push smart-roam SNR thresholds (`0x49F`/`0x4A0`/`0x469`,
+  mapping miniac's RSSI policy with a -95 dBm noise floor), percentage-based
+  rate thresholds (`0x49D`/`0x49E`) and load balancing (`0x462`). PMK-R0/R1
+  details and radio channel/width/power settings are not pushed yet; the AP
+  keeps its defaults.
+- Firmware upload recognizes Huawei `.cc` system images and `.pat` patch
+  images. Upgrades use the standard Image Data flow with Huawei vendor id 2011
+  and are unverified on hardware.
+
 ## Certificates
 
 MiniAC uses three independent certificate sets: CAPWAP DTLS, the web UI and
@@ -194,8 +244,9 @@ MiniAC uses three independent certificate sets: CAPWAP DTLS, the web UI and
 The repository ships a self-signed, redistributable DTLS identity under
 `certs/default/server.pem` (RSA-2048, SHA-256). The tested AP families — H3C
 AX60 and TP-Link TL-AP1300GI — complete the static-RSA handshake with it.
-Ruijie support is experimental: the RG-AP120-A uses a plaintext control channel
-and the RG-AP1920 uses DTLS.
+Huawei AirEngine APs instead onboard with a per-device PSK (see
+[Huawei AirEngine APs](#huawei-airengine-aps)); the Ruijie RG-AP120-A uses a
+plaintext control channel and the RG-AP1920 uses DTLS.
 
 Resolution order per AP profile:
 
@@ -204,10 +255,12 @@ Resolution order per AP profile:
 3. Ephemeral Ed25519 fallback (cannot negotiate the static-RSA suites the tested
    APs require, so it is a startup safety net rather than a deployment identity)
 
-WTPs do not verify the AC certificate, so no CA chain is shipped. Authentication
-is server-only; the AC never requests or validates a client certificate. See
-[doc/cert-param.md](doc/cert-param.md) for algorithms, cipher suites, coverage
-rationale and regeneration commands.
+The tested H3C and TP-Link WTPs do not verify the AC certificate, so no CA
+chain is shipped for them. Huawei AirEngine APs validate the AC certificate and
+onboard with PSK DTLS instead (see [Huawei AirEngine APs](#huawei-airengine-aps)).
+Authentication is server-only; the AC never requests or validates a client
+certificate. See [doc/cert-param.md](doc/cert-param.md) for algorithms, cipher
+suites, coverage rationale and regeneration commands.
 
 ### Web UI TLS
 
@@ -281,7 +334,7 @@ immediately for `present` links).
 Relative paths are resolved against the run directory (`-d`, default: the
 current directory):
 
-`miniac.db`, SQLite database, created on first start
+`miniac.db`, SQLite database (devices, WLAN templates, firmware, upgrade history and device PSKs), created on first start
 `miniac.ini`, Optional configuration file
 `certs/default/`, `certs/<vendor>/`, CAPWAP DTLS identities
 `certs/web/`, Web UI TLS identity, created on first HTTPS start
@@ -346,7 +399,7 @@ HTTPS. Restrict the INI file to the service account (`chmod 600`).
 
 - [doc/cert-param.md](doc/cert-param.md) — DTLS identity parameters and coverage
 - [doc/radio-settings-coverage.md](doc/radio-settings-coverage.md) — vendor radio settings matrix
-- [doc/vendor-messages-elements.md](doc/vendor-messages-elements.md) — vendor private messages and elements (TP-Link, H3C, Ruijie)
+- [doc/vendor-messages-elements.md](doc/vendor-messages-elements.md) — vendor private messages and elements (TP-Link, H3C, Ruijie, Huawei)
 - [doc/rfc5415.txt](doc/rfc5415.txt), [doc/rfc5416.txt](doc/rfc5416.txt) — protocol references
 
 ## Development
@@ -358,20 +411,16 @@ Build, test and repository layout notes are in
 
 - Only the H3C AX60 and TP-Link TL-AP1300GI have been tested on hardware; the
   other listed models and vendors are experimental.
-- DTLS is server-only; static RSA provides no forward secrecy. Both are
-  constraints of the tested firmware, not preferences.
+- DTLS is server-only; the static-RSA suites used by the tested H3C and
+  TP-Link firmware provide no forward secrecy. Huawei APs use PSK DTLS.
 - Roaming is pushed through each vendor's own settings (H3C and TP-Link APs
-  only; Ruijie and RFC WTPs keep the policy without a wire path); standard
-  802.11k neighbor reports and 802.11v BSS transition requests are not sent by
-  the AC.
+  only; Ruijie, Huawei and RFC WTPs keep the policy without a wire path);
+  standard 802.11k neighbor reports and 802.11v BSS transition requests are
+  not sent by the AC.
 - The 802.1X authenticator, user management and PKI are API-managed: the
   embedded UI can choose an 802.1X akm and its RADIUS source, but does not
-  manage users or certificates. Per-SSID enterprise policies are modeled,
-  validated and resolved against the live authenticator. So far only the
-  TP-Link dms generation (TL-7AP…) accepts them: `tplink-dms` pushes the
-  `SEC_OPTION` enterprise form with the RADIUS endpoint. The AC100 generation
-  rejects the enterprise option and H3C FIT has no 802.1X mode, so the
-  capability gate keeps those APs out.
+  manage users or certificates. The capability gate rejects AP models that
+  cannot express the selected policy.
 - Plaintext HTTP is loopback-only; any off-loopback listener requires HTTPS and
   credentials. Sessions are invalidated by a restart.
 

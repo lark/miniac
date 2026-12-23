@@ -5,8 +5,8 @@
 //! miniac carries separate forms for the Configuration Status Response, the
 //! Configuration Update Request, the Reset Request and the Clear Configuration
 //! Request: a vendor-neutral RFC 5415 form plus vendor overlays (H3C AX60/M60,
-//! TP-Link AC100). The profile selects which form and which control framing a
-//! session speaks.
+//! Huawei AirEngine, TP-Link AC100, Ruijie RG-AP120-A). The profile selects
+//! which form and which control framing a session speaks.
 //!
 //! When several vendors' WTPs meet one miniac, the profile is detected per
 //! device from its Discovery/Join Request (see [`VendorProfile::detect`]); a
@@ -19,7 +19,7 @@ use crate::capwap::{CtrlMsg, MsgElemType, MsgType};
 use crate::config::{self, Akm, Cipher, SecurityPolicy};
 use crate::elements::ImageIdentifier;
 use crate::vendor::framing::CtrlFrame;
-use crate::vendor::{h3c, ruijie, tplink, vsp};
+use crate::vendor::{h3c, huawei, ruijie, tplink, vsp};
 
 /// Which vendor form a session speaks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -27,6 +27,10 @@ pub enum VendorProfile {
     /// H3C AX60/M60: H3C framing (RFC header plus a 4-byte sequence field) and
     /// private elements carried as bare top-level tags.
     H3c,
+    /// Huawei AirEngine (VRP): RFC framing, the standard IEEE 802.11 WLAN
+    /// Configuration Request for the WLAN push, private configuration for
+    /// enterprise WLAN profiles and Huawei's 25 s Echo default.
+    Huawei,
     /// TP-Link AC100: RFC framing and private elements nested in the RFC
     /// Vendor Specific Payload element (37).
     TpLink,
@@ -50,14 +54,18 @@ impl VendorProfile {
     ///
     /// Otherwise the request is RFC-framed and the profile comes from the vendor
     /// identifier in the Vendor Specific Payload (element 37) — TP-Link AC100
-    /// carries its enterprise number there. A device whose identifier has no
-    /// custom form falls back to the vendor-neutral RFC profile.
+    /// and Huawei carry their enterprise number there — or from product strings
+    /// in the WTP Board Data/Descriptor. A device whose identifier has no custom
+    /// form falls back to the vendor-neutral RFC profile.
     pub fn detect(req: &[u8]) -> Self {
         if is_h3c_framed(req) {
             return VendorProfile::H3c;
         }
         if let Some(profile) = Self::for_vendor_id(rfc_vsp_vendor_id(req)) {
             return profile;
+        }
+        if huawei::looks_like_huawei(req) {
+            return VendorProfile::Huawei;
         }
         if ruijie::looks_like_ruijie(req) {
             return VendorProfile::Ruijie;
@@ -70,7 +78,21 @@ impl VendorProfile {
     /// listed, so [`VendorProfile::detect`] falls back to RFC otherwise.
     pub fn for_vendor_id(id: Option<u32>) -> Option<Self> {
         match id? {
+            huawei::VENDOR_ID => Some(VendorProfile::Huawei),
             tplink::VENDOR_ID => Some(VendorProfile::TpLink),
+            _ => None,
+        }
+    }
+
+    /// Profile for a stored vendor family label (`huawei`, `tp-link`, ...),
+    /// when one has a custom form.
+    pub fn for_vendor_name(vendor: &str) -> Option<Self> {
+        match vendor.trim().to_ascii_lowercase().as_str() {
+            "h3c" => Some(VendorProfile::H3c),
+            "huawei" => Some(VendorProfile::Huawei),
+            "tp-link" | "tplink" => Some(VendorProfile::TpLink),
+            "ruijie" => Some(VendorProfile::Ruijie),
+            "rfc" => Some(VendorProfile::Rfc),
             _ => None,
         }
     }
@@ -88,6 +110,7 @@ impl VendorProfile {
     pub fn cert_dir(self) -> &'static Path {
         match self {
             VendorProfile::H3c => Path::new("certs/h3c"),
+            VendorProfile::Huawei => Path::new("certs/huawei"),
             VendorProfile::TpLink => Path::new("certs/tplink"),
             VendorProfile::Ruijie => Path::new("certs/ruijie"),
             VendorProfile::Rfc => Path::new("certs/rfc"),
@@ -96,17 +119,22 @@ impl VendorProfile {
 
     /// Discovery Response for this profile, framed to wire bytes.
     ///
-    /// H3C mirrors the request's private prefix; the RFC and TP-Link forms use
-    /// the standards-shaped builder (`config::discovery_response`) with the
-    /// TP-Link enterprise number carried in the AC Descriptor.
-    pub fn discovery_response(
+    /// `bootstrap` asks the WTP to skip DTLS and join over plaintext for PSK
+    /// provisioning; only profiles that advertise [`Self::supports_psk_bootstrap`]
+    /// honor it. H3C mirrors the request's private prefix; Huawei adds its
+    /// Vendor Specific Payload with the DTLS sub-TLVs; the remaining RFC-style
+    /// forms use the standards-shaped builder (`config::discovery_response`)
+    /// with the vendor's enterprise number (TP-Link) in the AC Descriptor.
+    pub fn discovery_response_for(
         self,
         req: &[u8],
         ac_ips: &[Ipv4Addr],
         ac_name: &[u8],
+        bootstrap: bool,
     ) -> Option<Vec<u8>> {
         match self {
             VendorProfile::H3c => h3c::discovery_response(req, ac_ips, ac_name),
+            VendorProfile::Huawei => huawei::discovery_response(req, ac_ips, ac_name, bootstrap),
             VendorProfile::TpLink | VendorProfile::Ruijie | VendorProfile::Rfc => {
                 // RFC 5415 Discovery Request: 8-byte base header, Message Type at
                 // [8..12] (Discovery Request = 1), 1-byte sequence at [12].
@@ -125,10 +153,26 @@ impl VendorProfile {
         }
     }
 
+    /// Whether this profile supports the plaintext-to-PSK DTLS bootstrap flow.
+    pub fn supports_psk_bootstrap(self) -> bool {
+        matches!(self, VendorProfile::Huawei)
+    }
+
+    /// Vendor element (tag, value) appended to the Change State Event Response
+    /// to deliver the bootstrap PSK, or `None` when the profile has no carrier.
+    pub fn psk_provision_element(self, psk: &str) -> Option<(u16, Vec<u8>)> {
+        match self {
+            VendorProfile::Huawei => huawei::psk_provision_element(psk)
+                .map(|payload| (MsgElemType::VENDOR_SPECIFIC_PAYLOAD, payload)),
+            _ => None,
+        }
+    }
+
     /// Join Response for this profile. `ok` is false for an unapproved WTP.
     pub fn join_response(self, seq: u32, ac_ip: Ipv4Addr, ac_name: &[u8], ok: bool) -> CtrlMsg {
         match self {
             VendorProfile::H3c => h3c::join_response(seq, ac_ip, ok),
+            VendorProfile::Huawei => huawei::join_response(seq, ac_ip, ac_name, ok),
             VendorProfile::TpLink => tplink::join_response(seq, ac_ip, ac_name, ok),
             VendorProfile::Ruijie => ruijie::join_response(seq, ac_ip, ac_name, ok),
             VendorProfile::Rfc => config::join_response(seq, ac_ip, ac_name, 0, ok),
@@ -137,12 +181,14 @@ impl VendorProfile {
 
     /// Reset Request for this profile.
     ///
-    /// H3C uses its fixed `all_version` image identifier; TP-Link and RFC carry
-    /// a caller-supplied name (AC100 sends its own software version there).
-    /// TP-Link additionally attaches the private reset mask.
+    /// H3C uses its fixed `all_version` image identifier; Huawei carries the
+    /// caller-supplied name under enterprise number 2011; TP-Link carries it
+    /// under its enterprise number plus the private reset mask; RFC uses vendor
+    /// id 0 (AC100 sends its own software version there).
     pub fn reset_request(self, seq: u32, image_name: &[u8]) -> CtrlMsg {
         match self {
             VendorProfile::H3c => h3c::reset_request(seq, image_name),
+            VendorProfile::Huawei => huawei::reset_request(seq, image_name),
             VendorProfile::TpLink => {
                 tplink::reset_request(seq, image_name, tplink::RESET_MASK_RESTART)
             }
@@ -162,21 +208,30 @@ impl VendorProfile {
         config::clear_config_request(seq)
     }
 
-    /// LED on/off Configuration Update for this profile.
+    /// Whether this profile has an LED control carrier. Kept in sync with
+    /// [`VendorProfile::led_update_request`].
+    pub fn supports_led(self) -> bool {
+        !matches!(self, VendorProfile::Huawei)
+    }
+
+    /// LED on/off Configuration Update for this profile, or `None` when the
+    /// vendor has no LED carrier.
     ///
     /// H3C carries the u32 state in its 0xfdf4 element. TP-Link AC100 wraps the
     /// same u32 in private 57 inside the Vendor Specific Payload (captured from
     /// a TL-AC100 ↔ TL-AP1300GI session). Ruijie uses VSP 0x13dc with a
-    /// `[mode, state]` payload. RFC has no standard LED element, so it keeps the
-    /// H3C-shaped tag it used before.
-    pub fn led_update_request(self, seq: u32, on: bool) -> CtrlMsg {
+    /// `[mode, state]` payload. RFC has no standard LED element, so it uses the
+    /// H3C-shaped tag as the neutral fallback. Huawei's carrier is a private
+    /// sub-TLV whose layout is not characterized, so it has no request.
+    pub fn led_update_request(self, seq: u32, on: bool) -> Option<CtrlMsg> {
         match self {
-            VendorProfile::TpLink => tplink::led_update_request(seq, on),
-            VendorProfile::Ruijie => ruijie::led_update_request(seq, on),
-            VendorProfile::H3c | VendorProfile::Rfc => {
+            VendorProfile::Huawei => None,
+            VendorProfile::TpLink => Some(tplink::led_update_request(seq, on)),
+            VendorProfile::Ruijie => Some(ruijie::led_update_request(seq, on)),
+            VendorProfile::H3c | VendorProfile::Rfc => Some(
                 CtrlMsg::new(MsgType::CONFIG_UPDATE_REQ, seq)
-                    .add_elem(h3c::CFG_LED, &u32::from(on).to_be_bytes())
-            }
+                    .add_elem(h3c::CFG_LED, &u32::from(on).to_be_bytes()),
+            ),
         }
     }
 
@@ -190,7 +245,10 @@ impl VendorProfile {
     pub fn radio_channel_field(self, channel: u32) -> u32 {
         match self {
             VendorProfile::TpLink => u32::from(tplink::channel_field(channel)),
-            VendorProfile::H3c | VendorProfile::Ruijie | VendorProfile::Rfc => channel,
+            VendorProfile::H3c
+            | VendorProfile::Huawei
+            | VendorProfile::Ruijie
+            | VendorProfile::Rfc => channel,
         }
     }
 
@@ -198,6 +256,7 @@ impl VendorProfile {
     pub fn caps_token(self) -> &'static str {
         match self {
             VendorProfile::H3c => "h3c",
+            VendorProfile::Huawei => "huawei",
             VendorProfile::TpLink => "tplink",
             VendorProfile::Ruijie => "ruijie",
             VendorProfile::Rfc => "rfc",
@@ -210,6 +269,7 @@ impl VendorProfile {
     pub fn vendor_name(self) -> &'static str {
         match self {
             VendorProfile::H3c => "h3c",
+            VendorProfile::Huawei => "huawei",
             VendorProfile::TpLink => "tp-link",
             VendorProfile::Ruijie => "ruijie",
             VendorProfile::Rfc => "rfc",
@@ -298,8 +358,9 @@ impl VendorProfile {
                 }
             }
             // The RFC / vendor-neutral form carries the policy through the
-            // private security element with no lossy mapping.
-            VendorProfile::Ruijie | VendorProfile::Rfc => SecurityFields {
+            // private security element with no lossy mapping. Huawei uses the
+            // same RSN IE encoding, so its selectors are identical.
+            VendorProfile::Huawei | VendorProfile::Ruijie | VendorProfile::Rfc => SecurityFields {
                 encrypt: if policy.secured() { 1 } else { 0 },
                 cipher: policy.cipher.wire(),
                 auth: 0,
@@ -364,6 +425,7 @@ mod tests {
     #[test]
     fn framing_follows_profile() {
         assert_eq!(VendorProfile::H3c.frame(), CtrlFrame::H3c);
+        assert_eq!(VendorProfile::Huawei.frame(), CtrlFrame::Rfc);
         assert_eq!(VendorProfile::TpLink.frame(), CtrlFrame::Rfc);
         assert_eq!(VendorProfile::Ruijie.frame(), CtrlFrame::Rfc);
         assert_eq!(VendorProfile::Rfc.frame(), CtrlFrame::Rfc);
@@ -389,6 +451,23 @@ mod tests {
             })
             .encode_for(CtrlFrame::Rfc);
         assert_eq!(VendorProfile::detect(&tp), VendorProfile::TpLink);
+
+        // The Huawei enterprise number in the Vendor Specific Payload is
+        // Huawei; its WTP Board Data carries the same number.
+        let hw = CtrlMsg::new(MsgType::DISC_REQ, 7)
+            .add_element(crate::elements::BaseElem::VendorSpecific {
+                vendor_id: huawei::VENDOR_ID,
+                reserved: 0,
+                tlvs: vec![],
+            })
+            .encode_for(CtrlFrame::Rfc);
+        assert_eq!(VendorProfile::detect(&hw), VendorProfile::Huawei);
+        let mut board = huawei::VENDOR_ID.to_be_bytes().to_vec();
+        board.extend_from_slice(&[0x00, 0x04, 0x00, 0x06, 1, 2, 3, 4, 5, 6]);
+        let hw_board = CtrlMsg::new(MsgType::DISC_REQ, 7)
+            .add_elem(MsgElemType::WTP_BOARD_DATA, &board)
+            .encode_for(CtrlFrame::Rfc);
+        assert_eq!(VendorProfile::detect(&hw_board), VendorProfile::Huawei);
 
         // An RFC-framed request with an unknown (or absent) vendor identifier
         // falls back to RFC.
@@ -443,9 +522,39 @@ mod tests {
     }
 
     #[test]
+    fn led_update_request_requires_carrier() {
+        assert!(!VendorProfile::Huawei.supports_led());
+        for profile in [
+            VendorProfile::H3c,
+            VendorProfile::Huawei,
+            VendorProfile::TpLink,
+            VendorProfile::Ruijie,
+            VendorProfile::Rfc,
+        ] {
+            assert_eq!(
+                profile.led_update_request(5, true).is_some(),
+                profile.supports_led(),
+                "{profile:?}"
+            );
+        }
+        assert!(VendorProfile::Huawei.led_update_request(5, true).is_none());
+        for profile in [
+            VendorProfile::H3c,
+            VendorProfile::TpLink,
+            VendorProfile::Ruijie,
+            VendorProfile::Rfc,
+        ] {
+            let msg = profile.led_update_request(5, true).expect("LED carrier");
+            assert_eq!(msg.hdr.msg_type, MsgType::CONFIG_UPDATE_REQ);
+            assert!(!msg.elems.is_empty());
+        }
+    }
+
+    #[test]
     fn clear_config_request_is_vendor_neutral() {
         for p in [
             VendorProfile::H3c,
+            VendorProfile::Huawei,
             VendorProfile::TpLink,
             VendorProfile::Ruijie,
             VendorProfile::Rfc,
@@ -469,19 +578,22 @@ mod tests {
         let ac_ip = Ipv4Addr::new(192, 168, 0, 2);
 
         let rfc = VendorProfile::Rfc
-            .discovery_response(&req, &[ac_ip], b"miniac")
+            .discovery_response_for(&req, &[ac_ip], b"miniac", false)
             .expect("rfc response");
         // RFC base header, Message Type 2 and the echoed sequence.
         assert_eq!(&rfc[0..8], &[0x00, 0x10, 0x03, 0x00, 0, 0, 0, 0]);
         assert_eq!(&rfc[8..12], &[0, 0, 0, 2]);
         assert_eq!(rfc[12], 0x2a);
         // Elements start at offset 16 (8B base + 8B control header).
-        assert_eq!(&rfc[16..18], &crate::capwap::MsgElemType::AC_NAME.to_be_bytes());
+        assert_eq!(
+            &rfc[16..18],
+            &crate::capwap::MsgElemType::AC_NAME.to_be_bytes()
+        );
 
         // The TP-Link form is the same shape but carries its enterprise number
         // in the AC Descriptor's AC Information sub-elements.
         let tp = VendorProfile::TpLink
-            .discovery_response(&req, &[ac_ip], b"miniac")
+            .discovery_response_for(&req, &[ac_ip], b"miniac", false)
             .expect("tplink response");
         let tp_msg = CtrlMsg::decode(CtrlFrame::Rfc, &tp[8..]).expect("decode");
         let desc = tp_msg
@@ -494,7 +606,7 @@ mod tests {
         let mut bad = req;
         bad[11] = 3;
         assert!(VendorProfile::Rfc
-            .discovery_response(&bad, &[ac_ip], b"miniac")
+            .discovery_response_for(&bad, &[ac_ip], b"miniac", false)
             .is_none());
     }
 
@@ -551,5 +663,26 @@ mod tests {
                 .len(),
             16
         );
+    }
+
+    #[test]
+    fn psk_bootstrap_is_huawei_only() {
+        assert!(VendorProfile::Huawei.supports_psk_bootstrap());
+        for p in [
+            VendorProfile::H3c,
+            VendorProfile::TpLink,
+            VendorProfile::Ruijie,
+            VendorProfile::Rfc,
+        ] {
+            assert!(!p.supports_psk_bootstrap());
+            assert!(p.psk_provision_element("Abc12345").is_none());
+        }
+        let (tag, payload) = VendorProfile::Huawei
+            .psk_provision_element("Abc12345")
+            .expect("Huawei carrier");
+        assert_eq!(tag, MsgElemType::VENDOR_SPECIFIC_PAYLOAD);
+        assert_eq!(&payload[..4], &huawei::VENDOR_ID.to_be_bytes());
+        assert_eq!(&payload[4..8], &[0x0f, 0xf4, 0x00, 0x09]);
+        assert_eq!(&payload[8..], b"Abc12345\0");
     }
 }

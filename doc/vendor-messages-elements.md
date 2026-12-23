@@ -1,9 +1,9 @@
-# CAPWAP Private Message Types and Elements (TP-Link / H3C)
+# CAPWAP Private Message Types and Elements (TP-Link / H3C / Ruijie / Huawei)
 
 Copyright (c) 2026  Wang Jian
 
-Known private message types and element definitions for TP-Link AC100 / TL-AP1300GI and
-H3C AX60 / M60.
+Known private message types and element definitions for TP-Link AC100 / TL-AP1300GI
+(and the dms generation), H3C AX60 / M60, Ruijie FIT APs and Huawei AirEngine.
 
 Terminology: *message type* is the CAPWAP header `Type` field of a message
 (Discovery/Join/Config Status/…); *element tag* is the 16-bit TLV tag inside a message body.
@@ -270,3 +270,105 @@ or the RFC Vendor Specific Payload (element 37).
 | 0x33DD01 message type | WLAN configuration update | standard Add WLAN element (1024) per WLAN | AC→WTP | code |
 | 0x33DD02 message type | WLAN configuration update response | element 33 = Result Code | WTP→AC | code |
 | VSP 0x13EB | Per-STA RIPT PMK/state sync | opaque; not a WLAN configuration channel | WTP→AC | code |
+
+## 5. Huawei (AirEngine 5773)
+
+Huawei AirEngine APs validate the AC certificate on the certificate DTLS path and
+onboard through a per-device PSK bootstrap.
+
+| Item | Layout / semantics | Source |
+| --- | --- | --- |
+| Discovery Response sub-TLV 0x07DA `DtlsSwitch` | u32; 0 = plaintext bootstrap, 1 = start DTLS | code |
+| Discovery Response sub-TLV 0x07EF `DtlsMethod` | u32; 1 = GCM PSK (`PSK-AES128-GCM-SHA256`) | code |
+| Discovery Response sub-TLV 0x00B0 `DtlsNoAuth` | u32; 1 in secure mode so the enhanced branch attempts DTLS | code |
+| PSK provisioning TLV 0x0FF4 | PSK bytes (6–32 ASCII characters) delivered in plaintext Join/Change State before reset | code |
+| Private WLAN configuration message type 0x0007DB81 (response 0x0007DB82) | vendor id 2011 payload carrying element 37: `u32 header` followed by records `{op u32, path len u32, path, value len u32, value}` (all big-endian) | code + firmware reverse |
+| Standard WLAN Configuration Request (message type 0x0033DD01, element 1024) | IEEE 802.11 WLAN configuration for open/PSK/WPA3/802.1X SSIDs | code |
+| WCTRL VAP roaming request (message type 0x0033DD01, element 37) | `u32 vendor id (2011)` + 16-byte WCTRL object header + nested TLVs `{tag u16, len u16, value}` | code + firmware reverse |
+| Image Identifier vendor id 2011 | standard Image Data upgrade flow; firmware `.cc`/`.pat` version in the file header | code |
+
+Private configuration operation bitmask (parsed from the firmware's `#` path
+prefix by libconf `conf_parse_confd_path`):
+
+| Letter | Bit | Meaning |
+| --- | ---: | --- |
+| `C` | `0x01` | create |
+| `D` | `0x02` | delete |
+| `U` | `0x04` | update |
+| `M` | `0x10` | modify |
+| `B` | `0x20` | base |
+| `S` | `0x40` | set |
+
+Combined prefixes are bitwise ORs (`#CU = 0x05`, `#BD = 0x22`, `#BU = 0x24`).
+Profile instances are not separate fields: they are YANG list predicates in the
+path, using key `profile-name`, for example
+`/huawei-wlan-ssid-profile:wlan-ssid-profile/ssid-profiles/ssid-profile[profile-name=<name>]/ssid`.
+The same key selects entries in `ssid-profile`, `security-profile`, `vap-profile`
+and the radio 2G/5G profile lists. Enterprise profiles include both the radio and
+WLAN slot in their names (`miniac-{ssid,sec,vap,radius,dot1x,nac,auth,dom}-<radio>-<wlan>`)
+so the same slot number on 2.4G and 5G does not collide. The private stream
+creates the RADIUS server group, 802.1X access profile, AAA authentication
+scheme/domain and NAC authentication profile before binding the VAP to that NAC
+profile (`binding-authentication-profile` is a leafref to
+`/hw-nac:nac/authentication-profiles/authentication-profile/name`). The RADIUS
+`auth_server` must resolve to IPv4 because the AP's server list is
+`radius-server-ipv4`; hostnames are resolved and IPv6 is rejected.
+
+### WCTRL roaming TLVs (FIT push carrier)
+
+802.11k/v/r and band steering are not part of the private record stream above;
+the AP decodes them from WCTRL TLVs nested in the same Vendor Specific Payload
+(37) of a WLAN Configuration Request (0x0033DD01):
+
+```
+element 37 value:
+  u32  vendor id = 2011
+  u8[16] WCTRL object header:
+    byte 0: objType (1 = radio, 2 = VAP)
+    byte 1: wlanId  (1-based, VAP only)
+    byte 2: radioId (0-based; AP validates <= 5)
+    byte 3: operType
+    bytes 4..7:  objId (u32 BE)
+    bytes 8..11: apId  (u32 BE)
+    bytes 12..15: reserved (u32 BE)
+  nested TLVs: [tag u16 BE][len u16 BE][value]
+```
+
+For a VAP object the AP derives `vapId = radioId * 16 + wlanId - 1` (0..=95).
+miniac's radio numbers are one-based, so `radio_id - 1` is sent as `radioId`.
+The TLVs encoded by miniac are:
+
+| Tag | Value | Meaning |
+| --- | --- | --- |
+| `0x0238` | 1 byte `0/1` | band steering switch |
+| `0x0280` | 4 bytes `[ftSwitch, reassocTimeout, privateFt, overDs]` | 802.11r FT configuration; `reassocTimeout = 1` default; miniac sets `overDs = ftSwitch` so both over-air and over-DS are advertised |
+| `0x02ED` | 1 byte `0/1` | 802.11k RRM switch |
+| `0x02EE` | 1 byte `0/1` | 802.11v BTM switch |
+
+The FT payload is expanded by the AP into its 8-byte VAP FT config: bitmap bit 0
+is the FT switch, bit 1 is over-DS, byte 4 is private FT and byte 5 is the
+reassociation timeout; the AP then updates the RSN AKM bits for FT-PSK/FT-EAP.
+
+Per-radio steering uses CAPWAP Configuration Update Request (message type 7)
+with the same element 37 envelope and an object header of `objType = 1`
+(`radioId` 0-based, `wlanId` 0):
+
+| Tag | Value | Meaning |
+| --- | --- | --- |
+| `0x0462` | 4 bytes `u32 BE` | load-balance switch; miniac keeps it enabled (`1`, AP default) |
+| `0x0469` | 8 bytes `[highMargin, 0...]` | smart-roam SNR margin in dB |
+| `0x049F` | 8 bytes `[switch, snrThreshold, 0...]` | smart-roam SNR threshold |
+| `0x04A0` | 8 bytes `[switch, kickoffSnr, 0, 0, highMargin, 0, 0, 0]` | quick-kickoff SNR record; AP reorders into its 8-byte radio config |
+| `0x049D` | 8 bytes `[switch, 0, threshold u16 BE, 0, 0, 0, 0]` | smart-roam rate threshold (percent, 1..=100) |
+| `0x049E` | 8 bytes `[switch, 0, threshold u16 BE, 0, 0, 0, 0]` | quick-kickoff rate threshold (percent, 1..=100) |
+
+Huawei's smart-roam thresholds are SNR (dB), while miniac's policy stores RSSI
+(dBm). miniac converts with a fixed -95 dBm noise floor:
+`snr = (rssi + 95).clamp(0, 44)` and `margin = rssi - kick_rssi`; the defaults
+`rssi = -75` / `kick_rssi = -80` therefore become SNR 20 dB / 15 dB with a 5 dB
+margin, matching the firmware's default thresholds. The firmware labels the two
+rate thresholds "Smart-roam rate threshold(%)" and "Smart-roam rate
+quick-kickoff-threshold(%)"; miniac sends its policy percentage thresholds in
+the `u16 BE` field. `period`, `tier` and `mode` have no Huawei smart-roam
+mapping and are left at AP defaults. H3C has no rate threshold field and the
+rate policy is not sent to it.

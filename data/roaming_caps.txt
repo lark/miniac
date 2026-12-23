@@ -14,7 +14,7 @@
 #
 # Record format, one per line, '|'-separated (7 fields):
 #   vendor | model | version | feature | level | evidence | notes
-#     vendor  : profile token (h3c | tplink | ruijie | rfc)
+#     vendor  : profile token (h3c | huawei | tplink | ruijie | rfc)
 #     model   : device model; empty = any model of the vendor
 #     version : firmware/hardware version; empty = any version
 #     feature : lowercase dotted id (see src/capability/features.rs)
@@ -55,9 +55,10 @@ h3c | ax60 | | steer.rssi_kick | ac_assisted | fe0c/fe1a/fe1b thresholds sent by
 h3c | ax60 | | steer.band_steer | ac_assisted | fe31 band navigation | enabled when [h3c] band_navigation != 0
 
 # --- TP-Link AP1300GI -------------------------------------------------------
-# 11k/v and 11r are carried in the smart-roam payload (element 87). FT-EAP is
-# not usable in FIT mode: the AP needs the AC to relay PMK vendor messages and
-# miniac has no relay sender. No WPA3/PMF on this model.
+# 11k/v, 11r, RSSI and percentage rate thresholds are carried in the smart-roam
+# payload (element 87). FT-EAP is not usable in FIT mode: the AP needs the AC to
+# relay PMK vendor messages and miniac has no relay sender. No WPA3/PMF on this
+# model.
 tplink | ap1300gi | | rrm.capability_ie | ac_assisted | WLAN configuration carries RM capabilities | sent via smart-roam
 tplink | ap1300gi | | rrm.neighbor_report | ac_assisted | AP-local RRM engine | AC must enable it
 tplink | ap1300gi | | rrm.beacon_report.active | ac_assisted | AP-local measurement engine | AC must enable it
@@ -197,3 +198,64 @@ ruijie | rg-ap1920 | | cipher.ccmp | native | RSN IE | -
 ruijie | rg-ap1920 | | pmf.capable | native | 802.11w | -
 ruijie | rg-ap1920 | | pmf.required | native | 802.11w | -
 ruijie | rg-ap1920 | | steer.rssi_kick | ac_assisted | 0x0083/0x0084 RSSI steer | AC must push; no sender in miniac yet
+
+# --- Huawei AirEngine (VRP) -------------------------------------------------
+# The AP runs a local 802.1X authenticator and RADIUS client (AP-as-NAS); the
+# AC must push the WLAN profiles and RADIUS endpoint over the private
+# configuration message (CAPWAP 0x0007DB81, element 37). Firmware supports
+# 802.11k/v/r and smart-roam/band-steer/load-balance in its SSID/RRM/VAP YANG
+# profiles (list key `profile-name`); the FIT push carrier is WCTRL private
+# TLVs nested in element 37. miniac encodes 11k (0x2ED), 11v (0x2EE), 11r
+# (0x280, over-air + over-DS) and band steering (0x238); per-radio WCTRL TLVs
+# under message type 7 carry smart-roam SNR thresholds (0x49F/0x4A0/0x469,
+# RSSI mapped with a -95 dBm noise floor), percentage rate thresholds
+# (0x49D/0x49E) and load balance (0x462). PMK-R0/R1 details and MAB/accounting
+# are still not mapped.
+huawei | | | rrm.capability_ie | ac_assisted | AirEngine firmware: 802.11k switch in the SSID profile | miniac WCTRL TLV 0x2ED
+huawei | | | rrm.neighbor_report | ac_assisted | AirEngine firmware: 802.11k RRM measurement | miniac WCTRL TLV 0x2ED
+huawei | | | rrm.beacon_report.passive | ac_assisted | AirEngine firmware: 802.11k RRM engine | miniac WCTRL TLV 0x2ED
+huawei | | | rrm.beacon_report.active | ac_assisted | AirEngine firmware: 802.11k RRM engine | miniac WCTRL TLV 0x2ED
+huawei | | | rrm.report_collect | unsupported | AC-side RRM report collection not implemented | -
+huawei | | | btm.ap_local | ac_assisted | AirEngine firmware: 802.11v BSS transition switch and smart-roam | miniac WCTRL TLV 0x2EE
+huawei | | | btm.ac_assisted | unsupported | AC-emitted BTM action frames not implemented | AP-local BTM only
+huawei | | | btm.policy | unsupported | AC-side BTM policy not implemented | -
+huawei | | | btm.disassoc_imminent | ac_assisted | AirEngine firmware: 802.11v BTM/smart-roam | miniac WCTRL TLV 0x2EE
+huawei | | | btm.civic_location | unsupported | 802.11v civic location not characterized | -
+huawei | | | ft.psk | ac_assisted | AirEngine firmware: 802.11r over-the-air/over-the-ds with WPA2-PSK | miniac WCTRL TLV 0x280 (over-air + over-DS)
+huawei | | | ft.eap | ac_assisted | AirEngine firmware: 802.11r with WPA2-DOT1X | miniac WCTRL TLV 0x280 (over-air + over-DS)
+huawei | | | ft.sae | unsupported | AirEngine firmware: 11r with WPA3/WPA2-WPA3 not supported | -
+huawei | | | ft.over_air | ac_assisted | AirEngine firmware: dot11r-mode over-the-air (default) | miniac WCTRL TLV 0x280
+huawei | | | ft.over_ds | ac_assisted | AirEngine firmware: dot11r-mode over-the-ds | miniac WCTRL TLV 0x280 (overDs=1 with 11r)
+huawei | | | ft.mdid | config_only | no AC MDID push characterized | AP-local 11r default only
+huawei | | | ft.r0kh | config_only | no AC R0KH push characterized | AP-local only
+huawei | | | ft.r1kh | config_only | no AC R1KH push characterized | AP-local only
+huawei | | | ft.pmk_r0.local | ac_assisted | AP-as-NAS local 802.1X authenticator derives PMK-R0 | miniac WCTRL TLV 0x280 + enterprise private config (AP derives PMK-R0)
+huawei | | | ft.pmk_r0.from_eap | ac_assisted | AP-as-NAS derives PMK-R0 from local 802.1X | miniac WCTRL TLV 0x280 + enterprise private config (AP derives PMK-R0)
+huawei | | | pmk.ac_relay | unsupported | AP-as-NAS terminates 802.1X locally; no AC PMK relay | -
+huawei | | | pmk.over_ds | ac_assisted | AirEngine firmware: 11r over-the-ds | miniac WCTRL TLV 0x280 (overDs=1 with 11r)
+huawei | | | pmk.local | ac_assisted | AP-as-NAS local authenticator derives PMK locally | miniac WCTRL TLV 0x280
+huawei | | | pmk.none | native | AP-as-NAS derives PMK locally without AC relay | scope AP-local
+huawei | | | pmk.cache.wpa2 | config_only | no AC WPA2 PMKID cache push characterized | AP-local only
+huawei | | | akm.psk | native | AirEngine firmware: WPA2-PSK; RSN IE via WLAN configuration | -
+huawei | | | akm.psk_sha256 | unsupported | no PSK-SHA256 selector characterized | -
+huawei | | | akm.eap | ac_assisted | AP-as-NAS: AP-local 802.1X authenticator + RADIUS client | AC pushes profiles and RADIUS endpoint via private config TLV
+huawei | | | akm.eap_sha256 | unsupported | no enterprise SHA-256 selector characterized | -
+huawei | | | akm.eap_suite_b | unsupported | no enterprise Suite-B selector characterized | -
+huawei | | | akm.ft_psk | ac_assisted | AirEngine firmware: 11r with WPA2-PSK | miniac WCTRL TLV 0x280 (over-air + over-DS)
+huawei | | | akm.ft_psk_sha256 | unsupported | no FT-PSK-SHA256 selector characterized | -
+huawei | | | akm.ft_eap | ac_assisted | AirEngine firmware: 11r with WPA2-DOT1X | miniac WCTRL TLV 0x280 (over-air + over-DS)
+huawei | | | akm.ft_eap_sha256 | unsupported | AirEngine firmware: 11r with PMF not supported | -
+huawei | | | akm.ft_eap_sha384 | unsupported | no FT-EAP-SHA384 selector characterized | -
+huawei | | | akm.ft_sae | unsupported | AirEngine firmware: 11r with WPA3/WPA2-WPA3 not supported | -
+huawei | | | akm.sae | native | AirEngine firmware: WPA3-SAE; RSN IE via WLAN configuration | -
+huawei | | | cipher.ccmp | native | AirEngine firmware: AES/CCMP encryption mode | -
+huawei | | | cipher.gcmp256 | native | AirEngine firmware: AES-GCM-256 encryption mode | this AC has no GCMP-256 selector
+huawei | | | pmf.disabled | native | AirEngine firmware: PMF optional/mandatory switch | disabled default
+huawei | | | pmf.capable | native | AirEngine firmware: PMF optional mode | -
+huawei | | | pmf.required | native | AirEngine firmware: PMF mandatory mode | -
+huawei | | | sec.mab | ac_assisted | AirEngine firmware: local MAC access profile | AC must push the profile; no Huawei carrier in miniac yet
+huawei | | | sec.accounting | ac_assisted | AirEngine firmware: RADIUS accounting client | AC must push the accounting endpoint; no Huawei carrier in miniac yet
+huawei | | | steer.rssi_kick | ac_assisted | AirEngine firmware: smart-roam quick-kickoff (SNR thresholds) | miniac WCTRL TLVs 0x49F/0x4A0/0x469; rate thresholds via 0x49D/0x49E; RSSI→SNR assumes -95 dBm noise floor
+huawei | | | steer.band_steer | ac_assisted | AirEngine firmware: band-steer profile | miniac WCTRL TLV 0x238
+huawei | | | steer.load_balance | ac_assisted | AirEngine firmware: load-balance (default enabled) | miniac WCTRL TLV 0x462 (enabled)
+huawei | | | steer.btm_trigger | ac_assisted | AirEngine firmware: smart-roam/band-steer 802.11v modes | miniac WCTRL smart-roam TLVs + TLV 0x2EE

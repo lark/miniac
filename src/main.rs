@@ -2,6 +2,7 @@
 //!
 //! Copyright (c) 2026  Wang Jian
 
+mod bootstrap;
 mod capability;
 mod capwap;
 mod config;
@@ -41,6 +42,7 @@ use tracing::{debug, error, info, warn};
 
 use capwap::{CtrlMsg, CwElem, MsgElemType, MsgType, WtpContext, WtpState};
 use elements::BaseElem;
+use vendor::profile::VendorProfile;
 
 /// Image name carried by a Reset Request's Image Identifier on the RFC and
 /// TP-Link paths (AC100 names its own software version there). H3C ignores it:
@@ -51,6 +53,17 @@ const RESET_IMAGE_NAME: &[u8] = b"all_version";
 /// below the smallest MTU of the control path and matches the historical
 /// transfer shape of the supported WTPs.
 const IMAGE_BLOCK_SIZE: usize = 512;
+/// Huawei image pieces carry an 8-byte header and the AP caps payload at 1020.
+const HUAWEI_IMAGE_BLOCK_SIZE: usize = vendor::huawei::IMAGE_BLOCK_SIZE;
+
+/// Active Huawei image metadata needed by the CAPWAP update protocol.
+#[derive(Debug, Clone)]
+struct HuaweiFwInfo {
+    kind: firmware::FirmwareKind,
+    file_name: String,
+    version: String,
+    base_version: String,
+}
 
 /// Gap between the Image Data Response and the first block on the H3C path. The
 /// AX60 reads datagrams while it waits for the answer to its Image Data Request
@@ -78,10 +91,62 @@ const RESET_ATTEMPTS: u32 = 3;
 /// is ~2.3s; this leaves margin for a slower WTP without stalling the push.
 const PUSH_REPLY_TIMEOUT: Duration = Duration::from_secs(12);
 
+/// How long a peer that was steered into plaintext bootstrap may start its
+/// plaintext Join/Configure session. Long enough to cover the WTP's retry after
+/// a pending-approval refusal, short enough that a stale entry expires.
+const BOOTSTRAP_PEER_TTL: Duration = Duration::from_secs(300);
+
+/// Cached per-peer entries expire this long after their last refresh.
+const PEER_CACHE_TTL: Duration = Duration::from_secs(3600);
+/// How often the control loop evicts stale peer-cache and bootstrap entries.
+const PEER_CACHE_SWEEP: Duration = Duration::from_secs(60);
+
+/// Per-peer cache value with a last-seen timestamp. Discovery is answered on
+/// the unauthenticated plaintext path, so the peer maps must be bounded: a
+/// scanner spraying spoofed source IPs must not grow them without limit.
+struct PeerCacheEntry<T> {
+    value: T,
+    seen: Instant,
+}
+
+/// Delay after the Change State Event Response carrying the PSK before the
+/// Reset Request that makes the WTP reconnect with PSK DTLS. Gives the WTP
+/// time to persist the PSK and finish the first Run-entry configuration.
+const PSK_RESET_DELAY: Duration = Duration::from_secs(5);
+
+/// Route entry for one live CAPWAP session.
+#[derive(Clone)]
+struct SessionRoute {
+    tx: mpsc::Sender<Vec<u8>>,
+    plaintext: bool,
+}
+
 /// Framing used for a session's control messages. It is the detected profile of
 /// the peer's device, so several vendors' WTPs can share one miniac.
 fn frame(profile: vendor::profile::VendorProfile) -> vendor::framing::CtrlFrame {
     profile.frame()
+}
+
+/// Base MAC from a Discovery Request's WTP Board Data element (38).
+fn mac_from_discovery_packet(pkt: &[u8]) -> Option<device::Mac> {
+    if pkt.len() < 16 {
+        return None;
+    }
+    let mut off = 16;
+    while off + 4 <= pkt.len() {
+        let tag = u16::from_be_bytes([pkt[off], pkt[off + 1]]);
+        let len = u16::from_be_bytes([pkt[off + 2], pkt[off + 3]]) as usize;
+        let value = pkt.get(off + 4..off + 4 + len)?;
+        if tag == MsgElemType::WTP_BOARD_DATA {
+            if let Some(board) = elements::WtpBoardData::decode(value) {
+                if let Some(mac) = board.base_mac() {
+                    return Some(mac);
+                }
+            }
+        }
+        off += 4 + len;
+    }
+    None
 }
 
 /// Whether an inbound datagram is a DTLS record for a session on the control
@@ -143,11 +208,12 @@ async fn main() -> Result<()> {
         // profile needs an identity entry of its own.
         for p in [
             VendorProfile::H3c,
+            VendorProfile::Huawei,
             VendorProfile::TpLink,
             VendorProfile::Ruijie,
             VendorProfile::Rfc,
         ] {
-            m.insert(p, generate_dtls_config(p)?);
+            m.insert(p, generate_dtls_config(p, None)?);
         }
         Arc::new(m)
     };
@@ -156,10 +222,19 @@ async fn main() -> Result<()> {
     // by IP, not the full socket address: some WTPs (TP-Link TL-AP1300GI, H3C
     // AX60) start DTLS from a different source port than their Discovery, so a
     // port-keyed map would miss and misdetect the profile at DTLS time.
-    let peer_profiles: Arc<Mutex<HashMap<IpAddr, vendor::profile::VendorProfile>>> =
+    let peer_profiles: Arc<Mutex<HashMap<IpAddr, PeerCacheEntry<VendorProfile>>>> =
         Arc::new(Mutex::new(HashMap::new()));
 
-    let dispatcher_map: Arc<Mutex<HashMap<SocketAddr, mpsc::Sender<Vec<u8>>>>> =
+    // Peer IP -> WTP MAC learned from Discovery/Join, used to pick the
+    // per-device bootstrap PSK when the DTLS ClientHello arrives.
+    let peer_macs: Arc<Mutex<HashMap<IpAddr, PeerCacheEntry<device::Mac>>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+    // Peer IP -> time it was steered into plaintext bootstrap. Only peers in
+    // this set may open a plaintext CAPWAP session.
+    let bootstrap_peers: Arc<Mutex<HashMap<IpAddr, Instant>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+
+    let dispatcher_map: Arc<Mutex<HashMap<SocketAddr, SessionRoute>>> =
         Arc::new(Mutex::new(HashMap::new()));
 
     let db = Arc::new(db::Db::open("miniac.db")?);
@@ -208,8 +283,8 @@ async fn main() -> Result<()> {
     let wcfg = Arc::new(wcfg::WirelessConfigStore::new(db.clone())); // global wireless config + overrides + pending set
     let caps = Arc::new(fleet::ProductCapsStore::new(db.clone())); // product capability registry for the security recommender
     let features = Arc::new(capability::registry::FeatureRegistry::from_db(&db)?); // AP-side 11k/v/r feature registry
-    // Global roaming policy: DB-backed once the web plane saves it; the [h3c]
-    // settings only seed the first run so existing deployments keep their values.
+                                                                                   // Global roaming policy: DB-backed once the web plane saves it; the [h3c]
+                                                                                   // settings only seed the first run so existing deployments keep their values.
     let roaming_defaults = roaming::RoamingPolicy {
         band_steer: settings.h3c.band_navigation != 0,
         rssi_steer: settings.h3c.roaming != 0,
@@ -331,6 +406,8 @@ async fn main() -> Result<()> {
             socket,
             dispatcher_map.clone(),
             peer_profiles.clone(),
+            peer_macs.clone(),
+            bootstrap_peers.clone(),
             dtls_configs.clone(),
             devices.clone(),
             radios.clone(),
@@ -361,8 +438,10 @@ async fn main() -> Result<()> {
 /// session thread.
 async fn run_control_socket(
     socket: Arc<UdpSocket>,
-    dispatcher_map: Arc<Mutex<HashMap<SocketAddr, mpsc::Sender<Vec<u8>>>>>,
-    peer_profiles: Arc<Mutex<HashMap<IpAddr, vendor::profile::VendorProfile>>>,
+    dispatcher_map: Arc<Mutex<HashMap<SocketAddr, SessionRoute>>>,
+    peer_profiles: Arc<Mutex<HashMap<IpAddr, PeerCacheEntry<VendorProfile>>>>,
+    peer_macs: Arc<Mutex<HashMap<IpAddr, PeerCacheEntry<device::Mac>>>>,
+    bootstrap_peers: Arc<Mutex<HashMap<IpAddr, Instant>>>,
     dtls_configs: Arc<
         HashMap<vendor::profile::VendorProfile, Arc<rtc_dtls::config::HandshakeConfig>>,
     >,
@@ -386,6 +465,7 @@ async fn run_control_socket(
     // scanner turn drops into unbounded log/CPU work.
     let mut last_drop_log = Instant::now() - Duration::from_secs(60);
     let mut dropped = 0u64;
+    let mut last_sweep = Instant::now();
     loop {
         let (n, peer, info) = net::recv_from(&socket, &mut buf).await?;
         if !source.permits(peer.ip(), &info) {
@@ -399,6 +479,25 @@ async fn run_control_socket(
                 last_drop_log = Instant::now();
             }
             continue;
+        }
+        // Evict stale peer-cache and bootstrap entries: Discovery is answered
+        // before any authentication, so entries are attacker-refillable and
+        // must expire instead of growing without bound.
+        if last_sweep.elapsed() >= PEER_CACHE_SWEEP {
+            let now = Instant::now();
+            peer_profiles
+                .lock()
+                .await
+                .retain(|_, e| now.duration_since(e.seen) < PEER_CACHE_TTL);
+            peer_macs
+                .lock()
+                .await
+                .retain(|_, e| now.duration_since(e.seen) < PEER_CACHE_TTL);
+            bootstrap_peers
+                .lock()
+                .await
+                .retain(|_, t| now.duration_since(*t) < BOOTSTRAP_PEER_TTL);
+            last_sweep = now;
         }
         let pkt = buf[..n].to_vec();
         // AC address(es) for this datagram: the destination for unicast, the
@@ -416,55 +515,187 @@ async fn run_control_socket(
 
         // Profile already detected for this peer's device, if any (in-session
         // traffic and DTLS handshakes reuse it, even from a new source port).
+        // After an AC restart the cache is empty, so fall back to the vendor
+        // recorded for the device's last IP address.
         let known_profile = {
             let map = peer_profiles.lock().await;
-            map.get(&peer.ip()).copied()
-        };
+            map.get(&peer.ip()).map(|e| e.value)
+        }
+        .or_else(|| {
+            devices
+                .by_ip(&peer.ip().to_string())
+                .ok()
+                .flatten()
+                .and_then(|d| d.vendor.as_deref().and_then(VendorProfile::for_vendor_name))
+        });
 
-        let tx = {
+        let route = {
             let map = dispatcher_map.lock().await;
             map.get(&peer).cloned()
         };
 
-        if let Some(tx) = tx {
+        if let Some(route) = route {
             // A restarted peer begins again with a plaintext Discovery Request;
             // from a live address that means its old session is gone, so drop it
             // and answer. Anything else belongs to the live session.
-            if pkt.get(0) == Some(&0) && pkt.get(11) == Some(&1) {
+            if pkt.first() == Some(&0) && pkt.get(11) == Some(&1) {
                 info!(
                     "[<] from {}: Discovery Request on a live address, replacing session",
                     peer
                 );
                 dispatcher_map.lock().await.remove(&peer);
                 // fall through to answer the Discovery
+            } else if route.plaintext && is_dtls_client_hello(&pkt) {
+                // The WTP finished PSK provisioning and switched to DTLS on the
+                // same address; replace the bootstrap session.
+                info!(
+                    "[<] from {}: DTLS ClientHello replacing plaintext session",
+                    peer
+                );
+                dispatcher_map.lock().await.remove(&peer);
+                // fall through to start the DTLS session
+            } else if route.tx.is_closed() {
+                // The session ended (e.g. a pending Join was refused); drop the
+                // stale route so a retry can start a fresh session.
+                dispatcher_map.lock().await.remove(&peer);
+                // fall through to handle the packet as a new session
             } else {
-                if is_dtls_frame(&pkt) {
-                    let _ = tx.try_send(pkt);
+                let deliver = if route.plaintext {
+                    !is_dtls_frame(&pkt)
+                } else {
+                    is_dtls_frame(&pkt)
+                };
+                if deliver {
+                    let _ = route.tx.try_send(pkt);
                 }
                 continue;
             }
         }
 
         // 3. New Discovery
-        if pkt.get(0) == Some(&0) {
-            if pkt.get(11) == Some(&1) {
-                // MsgType: 1 (Discovery Request)
-                info!("[<] from {}: disc req", peer);
+        if pkt.first() == Some(&0) && pkt.get(11) == Some(&1) {
+            // MsgType: 1 (Discovery Request)
+            info!("[<] from {}: disc req", peer);
 
-                // The profile is detected from the device's own Discovery
-                // Request.
-                let prof = VendorProfile::detect(&pkt);
-                peer_profiles.lock().await.insert(peer.ip(), prof);
+            // The profile is detected from the device's own Discovery
+            // Request.
+            let prof = VendorProfile::detect(&pkt);
+            peer_profiles.lock().await.insert(
+                peer.ip(),
+                PeerCacheEntry {
+                    value: prof,
+                    seen: Instant::now(),
+                },
+            );
 
-                // The AC advertises its own control address (AC IPv4 List) so
-                // the WTP knows which destination to start DTLS/Join against.
-                match prof.discovery_response(&pkt, &ac_ips, b"My AC") {
-                    Some(resp) => {
-                        logx::device(format!("Discovery response to {} ({}B)", peer, resp.len()));
-                        socket.send_to(&resp, peer).await?;
-                    }
-                    None => warn!("[?] disc req from {} not {:?}-framed, dropped", peer, prof),
+            let mac = mac_from_discovery_packet(&pkt);
+            if let Some(mac) = mac {
+                peer_macs.lock().await.insert(
+                    peer.ip(),
+                    PeerCacheEntry {
+                        value: mac,
+                        seen: Instant::now(),
+                    },
+                );
+            }
+            let dev = match mac {
+                Some(mac) => devices.get(mac).ok().flatten(),
+                None => devices.by_ip(&peer.ip().to_string()).ok().flatten(),
+            };
+            if let (None, Some(d)) = (mac, dev.as_ref()) {
+                peer_macs.lock().await.insert(
+                    peer.ip(),
+                    PeerCacheEntry {
+                        value: d.mac,
+                        seen: Instant::now(),
+                    },
+                );
+            }
+            // A WTP needs plaintext bootstrap until it has been approved and
+            // has actually received a PSK. Generating the PSK only when the
+            // Change State Event Response is sent keeps an approved-but-never-
+            // provisioned AP on the bootstrap path instead of failing PSK DTLS.
+            let bootstrap = if prof.supports_psk_bootstrap() {
+                let provisioned = match &dev {
+                    Some(d) => d.approved && devices.psk(d.mac).ok().flatten().is_some(),
+                    None => false,
+                };
+                !provisioned
+            } else {
+                false
+            };
+            if bootstrap {
+                bootstrap_peers
+                    .lock()
+                    .await
+                    .insert(peer.ip(), Instant::now());
+            } else {
+                bootstrap_peers.lock().await.remove(&peer.ip());
+            }
+
+            // The AC advertises its own control address (AC IPv4 List) so the
+            // WTP knows which destination to start DTLS/Join against.
+            match prof.discovery_response_for(&pkt, &ac_ips, b"My AC", bootstrap) {
+                Some(resp) => {
+                    let mode = if bootstrap { "bootstrap" } else { "secure" };
+                    logx::device(format!(
+                        "Discovery response to {} ({}B, {})",
+                        peer,
+                        resp.len(),
+                        mode
+                    ));
+                    socket.send_to(&resp, peer).await?;
                 }
+                None => warn!("[?] disc req from {} not {:?}-framed, dropped", peer, prof),
+            }
+        }
+
+        // Plaintext bootstrap Join/Configure traffic: only accepted from peers
+        // that were just steered into bootstrap mode, and only for profiles that
+        // support the flow.
+        if pkt.first() == Some(&0) && pkt.get(11) != Some(&1) && pkt.len() >= 16 {
+            let prof = known_profile.unwrap_or_default();
+            let bootstrap_ok = prof.supports_psk_bootstrap()
+                && bootstrap_peers
+                    .lock()
+                    .await
+                    .get(&peer.ip())
+                    .is_some_and(|t| t.elapsed() < BOOTSTRAP_PEER_TTL);
+            if bootstrap_ok {
+                info!(
+                    "[<] from {}: plaintext bootstrap session ({:?})",
+                    peer, prof
+                );
+                let config = dtls_configs
+                    .get(&prof)
+                    .cloned()
+                    .unwrap_or_else(|| dtls_configs[&VendorProfile::Rfc].clone());
+                let tx = start_new_session(
+                    peer,
+                    prof,
+                    &dispatcher_map,
+                    &socket,
+                    &config,
+                    true,
+                    devices.clone(),
+                    radios.clone(),
+                    stations.clone(),
+                    fw.clone(),
+                    fw_policy.clone(),
+                    upgrade_reg.clone(),
+                    cfg_update_reg.clone(),
+                    wtp_cmd_reg.clone(),
+                    wcfg.clone(),
+                    features.clone(),
+                    roaming_policy.clone(),
+                    dot1x.clone(),
+                    ac_ips[0],
+                    h3c,
+                    bootstrap_peers.clone(),
+                )
+                .await;
+                let _ = tx.send(pkt).await;
+                continue;
             }
         }
 
@@ -482,17 +713,48 @@ async fn run_control_socket(
                 continue;
             }
             info!("[<] from {}: direct dtls hello ({:?})", peer, prof);
-            peer_profiles.lock().await.insert(peer.ip(), prof);
-            let config = dtls_configs
-                .get(&prof)
-                .cloned()
-                .unwrap_or_else(|| dtls_configs[&VendorProfile::Rfc].clone());
+            peer_profiles.lock().await.insert(
+                peer.ip(),
+                PeerCacheEntry {
+                    value: prof,
+                    seen: Instant::now(),
+                },
+            );
+            let psk = if prof.supports_psk_bootstrap() {
+                let mac = {
+                    let map = peer_macs.lock().await;
+                    map.get(&peer.ip()).map(|e| e.value)
+                };
+                let from_mac = mac.and_then(|mac| match devices.get(mac) {
+                    Ok(Some(d)) if d.approved => devices.psk(mac).ok().flatten(),
+                    _ => None,
+                });
+                from_mac.or_else(|| {
+                    devices
+                        .approved_psk_for_ip(&peer.ip().to_string())
+                        .ok()
+                        .flatten()
+                })
+            } else {
+                None
+            };
+            let config = match psk.as_deref() {
+                Some(key) => {
+                    info!("[<] from {}: dtls hello with PSK ({:?})", peer, prof);
+                    generate_dtls_config(prof, Some(key))?
+                }
+                None => dtls_configs
+                    .get(&prof)
+                    .cloned()
+                    .unwrap_or_else(|| dtls_configs[&VendorProfile::Rfc].clone()),
+            };
             let tx = start_new_session(
                 peer,
                 prof,
                 &dispatcher_map,
                 &socket,
                 &config,
+                false,
                 devices.clone(),
                 radios.clone(),
                 stations.clone(),
@@ -507,6 +769,7 @@ async fn run_control_socket(
                 dot1x.clone(),
                 ac_ips[0],
                 h3c,
+                bootstrap_peers.clone(),
             )
             .await;
             let _ = tx.send(pkt).await;
@@ -580,8 +843,14 @@ fn session_caps(
     mac: device::Mac,
 ) -> capability::DeviceCaps {
     let dev = devices.get(mac).ok().flatten();
-    let vendor = dev.as_ref().and_then(|d| d.vendor.clone()).unwrap_or_default();
-    let model = dev.as_ref().and_then(|d| d.model.clone()).unwrap_or_default();
+    let vendor = dev
+        .as_ref()
+        .and_then(|d| d.vendor.clone())
+        .unwrap_or_default();
+    let model = dev
+        .as_ref()
+        .and_then(|d| d.model.clone())
+        .unwrap_or_default();
     let version = dev
         .as_ref()
         .and_then(|d| d.sw_version.clone())
@@ -592,9 +861,10 @@ fn session_caps(
 async fn start_new_session(
     peer: SocketAddr,
     profile: vendor::profile::VendorProfile,
-    map: &Arc<Mutex<HashMap<SocketAddr, mpsc::Sender<Vec<u8>>>>>,
+    map: &Arc<Mutex<HashMap<SocketAddr, SessionRoute>>>,
     socket: &Arc<UdpSocket>,
     config: &Arc<rtc_dtls::config::HandshakeConfig>,
+    plaintext: bool,
     devices: Arc<device::DeviceStore>,
     radios: Arc<radio::RadioStore>,
     stations: Arc<station::StationStore>,
@@ -609,9 +879,16 @@ async fn start_new_session(
     dot1x: Arc<security::creds::Dot1xStore>,
     ac_ip: Ipv4Addr,
     h3c: settings::H3cSettings,
+    bootstrap_peers: Arc<Mutex<HashMap<IpAddr, Instant>>>,
 ) -> mpsc::Sender<Vec<u8>> {
     let (tx, rx) = mpsc::channel(100);
-    map.lock().await.insert(peer, tx.clone());
+    map.lock().await.insert(
+        peer,
+        SessionRoute {
+            tx: tx.clone(),
+            plaintext,
+        },
+    );
 
     let sock_clone = Arc::clone(socket);
     let conf_clone = Arc::clone(config);
@@ -619,8 +896,27 @@ async fn start_new_session(
     tokio::spawn(async move {
         info!("[*] with {}: session thread spawned ({:?})", peer, profile);
         if let Err(e) = handle_session(
-            peer, profile, rx, sock_clone, conf_clone, devices, radios, stations, fw, fw_policy,
-            upgrade, cfg_update, wtp_cmd, wcfg, features, roaming_policy, dot1x, ac_ip, h3c,
+            peer,
+            profile,
+            rx,
+            sock_clone,
+            conf_clone,
+            plaintext,
+            devices,
+            radios,
+            stations,
+            fw,
+            fw_policy,
+            upgrade,
+            cfg_update,
+            wtp_cmd,
+            wcfg,
+            features,
+            roaming_policy,
+            dot1x,
+            ac_ip,
+            h3c,
+            bootstrap_peers,
         )
         .await
         {
@@ -932,12 +1228,318 @@ async fn start_image_transfer(
     Ok(())
 }
 
+/// Transmit one Huawei image piece using the new 8-byte header and the
+/// vendor TLV 0x19f that selects it.
+async fn send_huawei_image_piece(
+    capdtls: &mut connection::CapwapDtls,
+    ctx: &mut WtpContext,
+    fw_upgrade: &mut firmware::FirmwareUpgrade,
+    profile: vendor::profile::VendorProfile,
+    peer: SocketAddr,
+    index: u32,
+    blk: &firmware::ImageDataBlock,
+) -> Result<()> {
+    let tail = blk.data_type == firmware::ImageDataType::Eof;
+    let dl = vendor::huawei::image_piece_request(ctx.next_seq(), tail, index, &blk.data);
+    let buf = dl.encode_for(frame(profile));
+    capdtls.write(&buf).await?;
+    fw_upgrade.pending_seq = Some(dl.hdr.seq_num);
+    ctx.set_last_sent(&dl, buf);
+    info!(
+        "[>] to {}: Huawei image piece {} ({}{}B)",
+        peer,
+        index,
+        if tail { "tail, " } else { "" },
+        blk.data.len()
+    );
+    Ok(())
+}
+
+/// Handle an Image Data Request from a Huawei AP: continue/progress reports,
+/// asynchronous update-result reports, and the initial image request that is
+/// answered with the AC-mode configuration response followed by piece 0.
+#[allow(clippy::too_many_arguments)]
+async fn handle_huawei_image_data_req(
+    capdtls: &mut connection::CapwapDtls,
+    ctx: &mut WtpContext,
+    fw_upgrade: &mut firmware::FirmwareUpgrade,
+    huawei_fw: &mut Option<HuaweiFwInfo>,
+    huawei_piece_index: &mut u32,
+    fw_record_id: &mut Option<i64>,
+    fw: &firmware::FirmwareStore,
+    profile: vendor::profile::VendorProfile,
+    peer: SocketAddr,
+    seq: u32,
+    msg: &CtrlMsg,
+) -> Result<()> {
+    if fw_upgrade.state == firmware::UpgradeState::Done {
+        debug!(
+            "[<] from {}: Huawei image data req after update completion ignored",
+            peer
+        );
+        return Ok(());
+    }
+    let tlvs = vendor::huawei::message_private_tlvs(msg);
+    if let Some((_, value)) = tlvs
+        .iter()
+        .find(|(tag, _)| *tag == vendor::huawei::SUB_TLV_UPDATE_RESULT)
+    {
+        let code = match value.as_slice() {
+            [a, b, c, d, ..] => u32::from_be_bytes([*a, *b, *c, *d]),
+            [a] => u32::from(*a),
+            _ => 1,
+        };
+        info!("[<] from {}: Huawei update result {}", peer, code);
+        if code == 0 {
+            if let Some(id) = fw_record_id.take() {
+                let _ = fw.mark_done(id);
+            }
+            if fw_upgrade.state != firmware::UpgradeState::Done {
+                if ctx.state == WtpState::Run {
+                    let name = fw_upgrade
+                        .image_id
+                        .as_ref()
+                        .map(|id| id.name.clone())
+                        .unwrap_or_else(|| RESET_IMAGE_NAME.to_vec());
+                    let reset = vendor::huawei::reset_request(ctx.next_seq(), &name);
+                    let buf = reset.encode_for(frame(profile));
+                    capdtls.write(&buf).await?;
+                    ctx.set_last_sent(&reset, buf);
+                    fw_upgrade.reset_sent();
+                    logx::firmware(format!(
+                        "Huawei update verified by {}; reset requested",
+                        peer
+                    ));
+                } else {
+                    // In the join-time ImageData state the AP reboots itself
+                    // after verifying the image; Reset Request is only honoured
+                    // in Run state.
+                    fw_upgrade.finish();
+                    logx::firmware(format!(
+                        "Huawei update verified by {}; AP will restart itself",
+                        peer
+                    ));
+                }
+            }
+        } else {
+            warn!("[!] from {}: Huawei update failed (result {})", peer, code);
+            logx::firmware(format!(
+                "Huawei firmware update on {} failed (result {})",
+                peer, code
+            ));
+            fw_upgrade.abort();
+            ctx.last_sent = None;
+        }
+        return Ok(());
+    }
+    if let Some((_, value)) = tlvs
+        .iter()
+        .find(|(tag, _)| *tag == vendor::huawei::SUB_TLV_PATCH_VERSION)
+    {
+        let version = String::from_utf8_lossy(value)
+            .trim_matches('\0')
+            .trim()
+            .to_string();
+        info!(
+            "[<] from {}: Huawei patch version report: {}",
+            peer, version
+        );
+    }
+    let has_image_id = msg.find_elems(MsgElemType::IMAGE_ID).next().is_some();
+    if !has_image_id {
+        if tlvs
+            .iter()
+            .any(|(tag, _)| *tag == vendor::huawei::SUB_TLV_UPDATE_CONTINUE)
+        {
+            debug!("[<] from {}: Huawei upgrade continue", peer);
+        } else if tlvs
+            .iter()
+            .any(|(tag, _)| *tag == vendor::huawei::SUB_TLV_PROGRESS)
+        {
+            debug!("[<] from {}: Huawei update progress report", peer);
+        } else if tlvs
+            .iter()
+            .any(|(tag, _)| *tag == vendor::huawei::SUB_TLV_MOD_INFO)
+        {
+            debug!("[<] from {}: Huawei module info report", peer);
+        } else {
+            debug!(
+                "[<] from {}: Huawei image data req without Image Identifier",
+                peer
+            );
+        }
+        return Ok(());
+    }
+    let Some(hw) = huawei_fw.clone() else {
+        warn!(
+            "[!] from {}: Huawei image request without an active image",
+            peer
+        );
+        return Ok(());
+    };
+    if fw_upgrade.session.is_none() {
+        warn!(
+            "[!] from {}: Huawei image request without loaded image bytes",
+            peer
+        );
+        return Ok(());
+    }
+    let starting = fw_upgrade.state == firmware::UpgradeState::Announced;
+    if starting {
+        fw_upgrade.start_download();
+        *huawei_piece_index = 0;
+    }
+    if fw_record_id.is_none() {
+        if let Some(info) = fw_upgrade.info.as_ref() {
+            let mac = ctx.mac.unwrap_or([0; 6]);
+            match fw.record_start(&mac, &hw.file_name, info.file_size, &info.hash) {
+                Ok(rid) => *fw_record_id = Some(rid),
+                Err(e) => warn!("[!] firmware record start failed: {}", e),
+            }
+        }
+    }
+    let info = match fw_upgrade.info.as_ref() {
+        Some(info) => info.clone(),
+        None => return Ok(()),
+    };
+    let resp = vendor::huawei::image_data_response_config(seq, &info, &hw.file_name);
+    let buf = resp.encode_for(frame(profile));
+    capdtls.write(&buf).await?;
+    ctx.set_last_sent(&resp, buf);
+    info!(
+        "[>] to {}: Huawei {} image {} (base {}) data resp (size {}, MD5 advertised, file {})",
+        peer,
+        hw.kind.as_str(),
+        hw.version,
+        if hw.base_version.is_empty() {
+            "-"
+        } else {
+            hw.base_version.as_str()
+        },
+        info.file_size,
+        hw.file_name
+    );
+    if starting {
+        if ctx.state != WtpState::Run {
+            ctx.state = WtpState::ImageData;
+            info!("[>] to {}: state -> ImageData", peer);
+        }
+        tokio::time::sleep(Duration::from_millis(FIRST_BLOCK_DELAY_MS)).await;
+    }
+    if let Some(blk) = fw_upgrade.current().cloned() {
+        send_huawei_image_piece(
+            capdtls,
+            ctx,
+            fw_upgrade,
+            profile,
+            peer,
+            *huawei_piece_index,
+            &blk,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+/// Handle an Image Data Response for a Huawei piece: 0 acknowledges the piece,
+/// 4 on a patch tail means the AP accepted the patch and loads it
+/// asynchronously (it reports the result in a later message).
+async fn handle_huawei_image_data_resp(
+    capdtls: &mut connection::CapwapDtls,
+    ctx: &mut WtpContext,
+    fw_upgrade: &mut firmware::FirmwareUpgrade,
+    huawei_fw: &Option<HuaweiFwInfo>,
+    huawei_piece_index: &mut u32,
+    profile: vendor::profile::VendorProfile,
+    peer: SocketAddr,
+    seq: u32,
+    msg: &CtrlMsg,
+) -> Result<()> {
+    if fw_upgrade.state == firmware::UpgradeState::Done {
+        debug!(
+            "[<] from {}: Huawei image data resp after completion ignored",
+            peer
+        );
+        return Ok(());
+    }
+    if fw_upgrade.pending_seq != Some(seq) || fw_upgrade.inflight.is_none() {
+        debug!(
+            "[<] from {}: Huawei image data resp does not ack the in-flight piece",
+            peer
+        );
+        return Ok(());
+    }
+    let code = vendor::huawei::result_code_be(msg).unwrap_or(0xff);
+    if code == 0 {
+        fw_upgrade.pending_seq = None;
+        fw_upgrade.complete_block();
+        *huawei_piece_index = huawei_piece_index.saturating_add(1);
+        if let Some(blk) = fw_upgrade.current().cloned() {
+            send_huawei_image_piece(
+                capdtls,
+                ctx,
+                fw_upgrade,
+                profile,
+                peer,
+                *huawei_piece_index,
+                &blk,
+            )
+            .await?;
+        } else {
+            // The AP verifies the image asynchronously and reports the result
+            // in a later message; reset only after a successful result report.
+            ctx.last_sent = None;
+            logx::firmware(format!(
+                "Huawei image transfer to {} complete; awaiting AP verification",
+                peer
+            ));
+        }
+    } else if code == 4 {
+        let patch_tail = fw_upgrade
+            .inflight
+            .as_ref()
+            .is_some_and(|b| b.data_type == firmware::ImageDataType::Eof)
+            && huawei_fw
+                .as_ref()
+                .is_some_and(|h| h.kind == firmware::FirmwareKind::Patch);
+        if patch_tail {
+            fw_upgrade.pending_seq = None;
+            fw_upgrade.complete_block();
+            ctx.last_sent = None;
+            logx::firmware(format!(
+                "Huawei patch accepted by {}; awaiting asynchronous patch load",
+                peer
+            ));
+        } else {
+            warn!(
+                "[!] from {}: Huawei image piece paused (result 4); retrying",
+                peer
+            );
+            // Keep the in-flight piece and last_sent so the retransmission
+            // timer resends it.
+        }
+    } else {
+        warn!(
+            "[!] from {}: Huawei image data rejected (result {})",
+            peer, code
+        );
+        logx::firmware(format!(
+            "Huawei firmware transfer to {} aborted (result {})",
+            peer, code
+        ));
+        fw_upgrade.abort();
+        ctx.last_sent = None;
+    }
+    Ok(())
+}
+
 async fn handle_session(
     peer: SocketAddr,
     profile: vendor::profile::VendorProfile,
     mut rx: mpsc::Receiver<Vec<u8>>,
     socket: Arc<UdpSocket>,
     config: Arc<rtc_dtls::config::HandshakeConfig>,
+    plaintext: bool,
     devices: Arc<device::DeviceStore>,
     radios: Arc<radio::RadioStore>,
     stations: Arc<station::StationStore>,
@@ -952,9 +1554,14 @@ async fn handle_session(
     dot1x: Arc<security::creds::Dot1xStore>,
     ac_ip: Ipv4Addr,
     h3c: settings::H3cSettings,
+    bootstrap_peers: Arc<Mutex<HashMap<IpAddr, Instant>>>,
 ) -> Result<()> {
     let local_addr = socket.local_addr()?;
-    let mut capdtls = connection::CapwapDtls::new(local_addr, peer, socket, config);
+    let mut capdtls = if plaintext {
+        connection::CapwapDtls::new_plain(peer, socket)
+    } else {
+        connection::CapwapDtls::new(local_addr, peer, socket, config)
+    };
     let mut handshake_logged = false;
 
     // Vendor form for the configuration message families (Configuration Status
@@ -972,6 +1579,8 @@ async fn handle_session(
     let mut cfg_status = config::ConfigStatus::new();
     let mut fw_upgrade = firmware::FirmwareUpgrade::new();
     let mut fw_record_id: Option<i64> = None;
+    let mut huawei_fw: Option<HuaweiFwInfo> = None;
+    let mut huawei_piece_index: u32 = 0;
     // Management-plane firmware trigger: the web/API layer pushes an UpgradeCmd
     // keyed by WTP MAC (via `upgrade`); we register after the join identifies
     // the MAC and act on a Start command by running the Image Data download.
@@ -990,6 +1599,11 @@ async fn handle_session(
     // RESET_DELAY / RESET_RETRY); a successful reset ends the session.
     let mut reset_due: Option<Instant> = None;
     let mut reset_attempts: u32 = 0;
+    // PSK bootstrap: delivered in the Change State Event Response, then a
+    // deferred Reset Request makes the WTP reconnect over PSK DTLS.
+    let mut psk_provision_pending = false;
+    let mut psk_reset_due: Option<Instant> = None;
+    let mut psk_reset_attempts: u32 = 0;
 
     loop {
         let retrans_duration = ctx
@@ -1019,11 +1633,18 @@ async fn handle_session(
         let next_reset = reset_due
             .map(|at| at.saturating_duration_since(Instant::now()))
             .unwrap_or(Duration::from_secs(60));
+        // Also wake in time for the post-PSK-provisioning reset.
+        let next_psk_reset = psk_reset_due
+            .map(|at| at.saturating_duration_since(Instant::now()))
+            .unwrap_or(Duration::from_secs(60));
         let mut sleep_duration = std::cmp::min(
             retrans_duration,
             std::cmp::min(
                 idle_duration,
-                std::cmp::min(next_echo, std::cmp::min(next_push, next_reset)),
+                std::cmp::min(
+                    next_echo,
+                    std::cmp::min(next_push, std::cmp::min(next_reset, next_psk_reset)),
+                ),
             ),
         );
         // Keep the DTLS retransmit timer ahead of the sleep, so handshake
@@ -1047,7 +1668,7 @@ async fn handle_session(
                     return Ok(());
                 };
                 let app_datas = capdtls.feed(&pkt).await?;
-                if capdtls.handshake_complete() && !handshake_logged {
+                if !plaintext && capdtls.handshake_complete() && !handshake_logged {
                     handshake_logged = true;
                     info!("[!] with {}: dtls handshake done", peer);
                 }
@@ -1232,6 +1853,27 @@ async fn handle_session(
                                     .filter_map(|e| vendor::tplink::parse_model_info(&e.data))
                                     .next();
                             }
+                            // Huawei packs the software/hardware versions into
+                            // vendor-prefixed records inside WTP Descriptor.
+                            if profile == vendor::profile::VendorProfile::Huawei {
+                                if let Some(body) = msg
+                                    .find_elems(MsgElemType::WTP_DESCRIPTOR)
+                                    .next()
+                                    .map(|e| e.data.as_slice())
+                                {
+                                    if let Some(v) = vendor::huawei::parse_wtp_descriptor(body) {
+                                        if v.hardware.is_some() {
+                                            hw_ver = v.hardware;
+                                        }
+                                        if v.software.is_some() {
+                                            sw_ver = v.software;
+                                        }
+                                        if model.is_none() {
+                                            model = v.model;
+                                        }
+                                    }
+                                }
+                            }
                             if model.is_none() {
                                 model = wtp_model_from_elems(&elems);
                             }
@@ -1270,6 +1912,17 @@ async fn handle_session(
                                     ));
                                     return Ok(());
                                 }
+                                // Plaintext bootstrap session of an approved WTP:
+                                // the PSK is issued when the Change State Event
+                                // Response is built, so a WTP that drops before
+                                // reaching Run stays on the bootstrap path.
+                                if plaintext && profile.supports_psk_bootstrap() {
+                                    psk_provision_pending = true;
+                                    logx::device(format!(
+                                        "WTP {} approved; PSK will be provisioned in the Change State Event Response",
+                                        device::mac_to_str(mac)
+                                    ));
+                                }
                                 // Advertise this session so the web plane can
                                 // trigger firmware upgrades for this WTP.
                                 upgrade.register(mac, upgrade_tx.clone());
@@ -1285,6 +1938,7 @@ async fn handle_session(
                                     profile,
                                     vendor::profile::VendorProfile::H3c
                                         | vendor::profile::VendorProfile::Ruijie
+                                        | vendor::profile::VendorProfile::Huawei
                                 ) {
                                     if !fw_policy.update_on_join() {
                                         // Startup updates are opt-in: a power
@@ -1295,19 +1949,122 @@ async fn handle_session(
                                         match fw.get_image(id) {
                                             Ok(Some(img)) => match fw.load_image_bytes(id) {
                                                 Ok(Some(bytes)) => {
-                                                    let name = img.file_name.clone().into_bytes();
-                                                    fw_upgrade.announce(
-                                                        bytes,
-                                                        IMAGE_BLOCK_SIZE,
-                                                        firmware::ImageIdentifier {
-                                                            vendor_id: vendor::h3c::IMAGE_ID_PREFIX,
-                                                            name: name.clone(),
+                                                    let is_huawei = profile
+                                                        == vendor::profile::VendorProfile::Huawei;
+                                                    let patch_ok = !is_huawei
+                                                        || !img.is_patch()
+                                                        || sw_ver.as_deref().is_some_and(|sw| {
+                                                            firmware::patch_base_matches(&img, sw)
+                                                        });
+                                                    if is_huawei && img.is_patch() {
+                                                        if !patch_ok {
+                                                            warn!(
+                                                                "[!] queued patch {} does not match {} software {}",
+                                                                img.version,
+                                                                device::mac_to_str(mac),
+                                                                sw_ver.as_deref().unwrap_or("unknown")
+                                                            );
+                                                        } else {
+                                                            // Patches are applied in Run state via
+                                                            // Config Update private TLV 0x1a5.
+                                                            upgrade.trigger(
+                                                                mac,
+                                                                firmware::UpgradeCmd::Start {
+                                                                    image: bytes,
+                                                                    name: img.file_name.clone(),
+                                                                    version: img.version.clone(),
+                                                                    kind: img.kind,
+                                                                    base_version: img.base_version.clone(),
+                                                                },
+                                                            );
+                                                            logx::firmware(format!(
+                                                                "patch {} queued for {} to be applied in Run state",
+                                                                img.stored_path,
+                                                                device::mac_to_str(mac)
+                                                            ));
+                                                        }
+                                                    } else if is_huawei {
+                                                        // Full Huawei images are advertised in the
+                                                        // Join Response (Image Identifier + BiosInfo).
+                                                        let name = img.version.clone().into_bytes();
+                                                        fw_upgrade.announce(
+                                                            bytes,
+                                                            HUAWEI_IMAGE_BLOCK_SIZE,
+                                                            firmware::ImageIdentifier {
+                                                                vendor_id: vendor::huawei::VENDOR_ID,
+                                                                name: name.clone(),
+                                                            },
+                                                        );
+                                                        huawei_fw = Some(HuaweiFwInfo {
+                                                            kind: img.kind,
+                                                            file_name: img.file_name.clone(),
+                                                            version: img.version.clone(),
+                                                            base_version: img.base_version.clone(),
+                                                        });
+                                                        huawei_piece_index = 0;
+                                                        join_version = Some(img.version.clone());
+                                                        join_image = Some(name);
+                                                        logx::firmware(format!(
+                                                            "firmware {} announced to {} in the join response",
+                                                            img.stored_path,
+                                                            device::mac_to_str(mac)
+                                                        ));
+                                                    } else {
+                                                        let name = img.file_name.clone().into_bytes();
+                                                        fw_upgrade.announce(
+                                                            bytes,
+                                                            IMAGE_BLOCK_SIZE,
+                                                            firmware::ImageIdentifier {
+                                                                vendor_id: vendor::h3c::IMAGE_ID_PREFIX,
+                                                                name: name.clone(),
+                                                            },
+                                                        );
+                                                        join_version = Some(img.version.clone());
+                                                        join_image = Some(name);
+                                                        logx::firmware(format!(
+                                                            "firmware {} announced to {} in the join response",
+                                                            img.stored_path,
+                                                            device::mac_to_str(mac)
+                                                        ));
+                                                    }
+                                                }
+                                                Ok(None) => warn!(
+                                                    "[!] queued image {} missing from disk",
+                                                    img.stored_path
+                                                ),
+                                                Err(e) => warn!(
+                                                    "[!] cannot read queued image {}: {}",
+                                                    img.stored_path, e
+                                                ),
+                                            },
+                                            Ok(None) => {
+                                                warn!("[!] queued image {} no longer catalogued", id)
+                                            }
+                                            Err(e) => {
+                                                warn!("[!] queued image {} lookup failed: {}", id, e)
+                                            }
+                                        }
+                                    }
+                                } else if fw_policy.update_on_join() {
+                                    // Profiles without a join-time image carrier
+                                    // pick up a queued upgrade once the session
+                                    // reaches Run through the upgrade channel.
+                                    if let Some(id) = upgrade.take_pending(mac) {
+                                        match fw.get_image(id) {
+                                            Ok(Some(img)) => match fw.load_image_bytes(id) {
+                                                Ok(Some(bytes)) => {
+                                                    upgrade.trigger(
+                                                        mac,
+                                                        firmware::UpgradeCmd::Start {
+                                                            image: bytes,
+                                                            name: img.file_name.clone(),
+                                                            version: img.version.clone(),
+                                                            kind: img.kind,
+                                                            base_version: img.base_version.clone(),
                                                         },
                                                     );
-                                                    join_version = Some(img.version.clone());
-                                                    join_image = Some(name);
                                                     logx::firmware(format!(
-                                                        "firmware {} announced to {} in the join response",
+                                                        "firmware {} queued for {} to be announced in Run state",
                                                         img.stored_path,
                                                         device::mac_to_str(mac)
                                                     ));
@@ -1350,6 +2107,16 @@ async fn handle_session(
                                         b"miniac",
                                         join_version.as_deref().unwrap_or_default(),
                                         &String::from_utf8_lossy(name),
+                                    )
+                                }
+                                (Some(name), vendor::profile::VendorProfile::Huawei) => {
+                                    let version = String::from_utf8_lossy(name);
+                                    vendor::huawei::join_response_with_image(
+                                        seq,
+                                        ac_ip,
+                                        b"miniac",
+                                        true,
+                                        Some(version.as_ref()),
                                     )
                                 }
                                 _ => profile.join_response(seq, ac_ip, b"miniac", true),
@@ -1506,6 +2273,12 @@ async fn handle_session(
                                 vendor::profile::VendorProfile::Ruijie => {
                                     vendor::ruijie::config_status_response(seq)
                                 }
+                                // AirEngine takes the RFC element set with its
+                                // own 25 s Echo default; the WLANs are defined
+                                // by the Run-entry WLAN Configuration Requests.
+                                vendor::profile::VendorProfile::Huawei => {
+                                    vendor::huawei::config_status_response(seq)
+                                }
                                 _ => vendor::h3c::config_status_response(
                                     &vendor::h3c::ConfigStatusResp {
                                         seq,
@@ -1528,13 +2301,14 @@ async fn handle_session(
                             capdtls.write(&resp_buf).await?;
                             ctx.set_last_sent(&resp_msg, resp_buf);
                             cfg_status.mark_pushed([vendor::h3c::WLAN_CFG_H3C]);
-                            // The TP-Link and Ruijie forms carry no WLAN
+                            // The TP-Link, Ruijie and Huawei forms carry no WLAN
                             // configuration, so their WLANs go out only in the
                             // later Run-entry push.
                             let resp_wlans = if matches!(
                                 profile,
                                 vendor::profile::VendorProfile::TpLink
                                     | vendor::profile::VendorProfile::Ruijie
+                                    | vendor::profile::VendorProfile::Huawei
                             ) {
                                 0
                             } else {
@@ -1564,7 +2338,33 @@ async fn handle_session(
                                     }
                                 }
                             }
-                            let resp_msg = CtrlMsg::new(MsgType::CHANGE_STATE_EV_RESP, seq);
+                            let mut resp_msg = CtrlMsg::new(MsgType::CHANGE_STATE_EV_RESP, seq);
+                            let mut psk_provisioned = false;
+                            if std::mem::take(&mut psk_provision_pending) {
+                                match ctx.mac {
+                                    Some(mac) => match devices.ensure_psk(mac) {
+                                        Ok(psk) => match profile.psk_provision_element(&psk) {
+                                            Some((tag, data)) => {
+                                                resp_msg = resp_msg.add_elem(tag, &data);
+                                                psk_provisioned = true;
+                                            }
+                                            None => warn!(
+                                                "[!] with {}: profile has no PSK provisioning element",
+                                                peer
+                                            ),
+                                        },
+                                        Err(e) => warn!(
+                                            "[!] WTP {}: PSK issue failed: {}",
+                                            device::mac_to_str(mac),
+                                            e
+                                        ),
+                                    },
+                                    None => warn!(
+                                        "[!] with {}: cannot issue PSK without WTP MAC",
+                                        peer
+                                    ),
+                                }
+                            }
                             let resp_buf = resp_msg.encode_for(frame(profile));
                             capdtls.write(&resp_buf).await?;
                             ctx.set_last_sent(&resp_msg, resp_buf);
@@ -1582,6 +2382,17 @@ async fn handle_session(
                             // retransmitted.
                             cfg_status.mark_acked(cfg_status.pending().collect::<Vec<u16>>());
                             ctx.last_sent = None;
+                            if psk_provisioned {
+                                psk_reset_due = Some(Instant::now() + PSK_RESET_DELAY);
+                                psk_reset_attempts = 0;
+                                // The PSK has been delivered: this address must
+                                // not accept plaintext bootstrap traffic again.
+                                bootstrap_peers.lock().await.remove(&peer.ip());
+                                logx::device(format!(
+                                    "PSK provisioned to {}; reset scheduled to switch to PSK DTLS",
+                                    peer
+                                ));
+                            }
 
                             // TP-Link accepts WLAN configuration only in this
                             // private message and only while the WTP runs: its
@@ -1726,12 +2537,9 @@ async fn handle_session(
                                 // operator chose (or the WTP reported) is pushed
                                 // again. Unknown (never reported) pushes nothing.
                                 if let Some(on) = devices.get(mac)?.and_then(|d| d.led_on) {
-                                    let seq = ctx.next_seq();
-                                    ctx.burst_msg(
-                                        profile
-                                            .led_update_request(seq, on)
-                                            .encode_for(frame(profile)),
-                                    );
+                                    if let Some(req) = profile.led_update_request(ctx.next_seq(), on) {
+                                        ctx.burst_msg(req.encode_for(frame(profile)));
+                                    }
                                 }
                                 let radios_queued = ctx.push_queue.len();
                                 let burst_queued = ctx.push_burst.len();
@@ -1842,12 +2650,9 @@ async fn handle_session(
                                 // report the LED state back, so there is nothing
                                 // to learn from Echo.
                                 if let Some(on) = devices.get(mac)?.and_then(|d| d.led_on) {
-                                    let seq = ctx.next_seq();
-                                    ctx.burst_msg(
-                                        profile
-                                            .led_update_request(seq, on)
-                                            .encode_for(frame(profile)),
-                                    );
+                                    if let Some(req) = profile.led_update_request(ctx.next_seq(), on) {
+                                        ctx.burst_msg(req.encode_for(frame(profile)));
+                                    }
                                 }
                                 let radios_queued = ctx.push_queue.len();
                                 let burst_queued = ctx.push_burst.len();
@@ -1862,6 +2667,164 @@ async fn handle_session(
                                     "pushed {} radio(s) and {} WLAN config(s) to {} in Run state",
                                     radios_queued,
                                     wlans.len(),
+                                    peer
+                                ));
+                            }
+                            // AirEngine takes each WLAN as a standard IEEE 802.11
+                            // WLAN Configuration Request (3398913): one Add WLAN
+                            // (1024) plus its RSN IE (1029) per message. Enterprise
+                            // WLANs first queue a private configuration request (0x0007DB81)
+                            // with the VAP/SSID/security profiles and RADIUS server
+                            // group. Per-VAP roaming switches (11k/11v/11r/band steer)
+                            // and per-radio smart-roam/load-balance settings follow as
+                            // WCTRL TLVs in element 37. Messages are released one at a
+                            // time on the matching response or the serialized-push timeout.
+                            if profile == vendor::profile::VendorProfile::Huawei {
+                                let mac = ctx.mac.unwrap_or([0; 6]);
+                                if radios.list_wlans(mac)?.is_empty() {
+                                    let caps = session_caps(&features, &devices, mac);
+                                    wcfg.materialize_with(&radios, mac, |g, _| {
+                                        g.applies_to(&caps)
+                                    })?;
+                                }
+                                let wlans = configs_for_session(
+                                    &radios, mac, &devices, &features, ac_ip, &dot1x,
+                                )?;
+                                if wlans.is_empty() {
+                                    warn!(
+                                        "[!] {}: no WLAN configuration to push (all SSIDs skipped or out of scope)",
+                                        device::mac_to_str(mac)
+                                    );
+                                }
+                                let policy = roaming_policy.get();
+                                let mut radio_ids: Vec<u8> =
+                                    radios.list_by_device(mac)?.into_iter().map(|r| r.radio_id).collect();
+                                let mut pushed_wlans = 0usize;
+                                let mut desired_profiles: Vec<(u8, u8)> = Vec::new();
+                                for w in &wlans {
+                                    if !(1..=16).contains(&w.wlan_id) {
+                                        warn!(
+                                            "[!] to {}: WLAN slot {}/{} skipped: outside 1..=16",
+                                            peer, w.radio_id, w.wlan_id
+                                        );
+                                        continue;
+                                    }
+                                    // An enterprise WLAN needs the AP's local
+                                    // WLAN profiles and RADIUS endpoint before
+                                    // the standard Add WLAN binds it.
+                                    if w.security.akm.is_enterprise() {
+                                        if let Some(radius) = &w.security.radius {
+                                            let auth_ip = match vendor::huawei::resolve_radius_ipv4(
+                                                &radius.auth_server,
+                                                radius.auth_port,
+                                            )
+                                            .await
+                                            {
+                                                Ok(ip) => ip,
+                                                Err(e) => {
+                                                    warn!(
+                                                        "[!] to {}: Huawei enterprise WLAN {}/{} skipped: {e}",
+                                                        peer, w.radio_id, w.wlan_id
+                                                    );
+                                                    continue;
+                                                }
+                                            };
+                                            match vendor::huawei::enterprise_wlan_records(
+                                                w, radius, auth_ip,
+                                            ) {
+                                                Ok(records) => {
+                                                    let req = vendor::huawei::private_config_request(
+                                                        ctx.next_seq(),
+                                                        &records,
+                                                    );
+                                                    ctx.push_msg(req.encode_for(frame(profile)));
+                                                    desired_profiles.push((w.radio_id, w.wlan_id));
+                                                }
+                                                Err(e) => {
+                                                    warn!(
+                                                        "[!] to {}: Huawei enterprise WLAN {}/{} skipped: {e}",
+                                                        peer, w.radio_id, w.wlan_id
+                                                    );
+                                                    continue;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    let req = vendor::huawei::wlan_config_update_request(
+                                        ctx.next_seq(),
+                                        w,
+                                    );
+                                    ctx.push_msg(req.encode_for(frame(profile)));
+                                    let roaming = vendor::huawei::wctrl_roaming_vap_request(
+                                        ctx.next_seq(),
+                                        w.radio_id,
+                                        w.wlan_id,
+                                        &policy,
+                                    );
+                                    ctx.push_msg(roaming.encode_for(frame(profile)));
+                                    pushed_wlans += 1;
+                                    if !radio_ids.contains(&w.radio_id) {
+                                        radio_ids.push(w.radio_id);
+                                    }
+                                }
+                                match devices.huawei_profile_slots(mac) {
+                                    Ok(previous) => {
+                                        let mut deletes = Vec::new();
+                                        for (radio_id, wlan_id) in previous {
+                                            if !desired_profiles
+                                                .contains(&(radio_id, wlan_id))
+                                            {
+                                                deletes.extend(
+                                                    vendor::huawei::delete_wlan_profiles(
+                                                        radio_id, wlan_id,
+                                                    ),
+                                                );
+                                            }
+                                        }
+                                        if !deletes.is_empty() {
+                                            let req = vendor::huawei::private_config_request(
+                                                ctx.next_seq(),
+                                                &deletes,
+                                            );
+                                            ctx.push_msg(req.encode_for(frame(profile)));
+                                        }
+                                        if let Err(e) = devices
+                                            .replace_huawei_profile_slots(mac, &desired_profiles)
+                                        {
+                                            warn!(
+                                                "[!] to {}: cannot persist Huawei profile slots: {e}",
+                                                peer
+                                            );
+                                        }
+                                    }
+                                    Err(e) => {
+                                        warn!(
+                                            "[!] to {}: cannot load Huawei profile slots: {e}",
+                                            peer
+                                        );
+                                    }
+                                }
+                                radio_ids.sort_unstable();
+                                radio_ids.dedup();
+                                for radio_id in radio_ids {
+                                    let roaming = vendor::huawei::wctrl_roaming_radio_request(
+                                        ctx.next_seq(),
+                                        radio_id,
+                                        &policy,
+                                    );
+                                    ctx.push_msg(roaming.encode_for(frame(profile)));
+                                }
+                                let queued = ctx.push_queue.len();
+                                for buf in ctx.release_push() {
+                                    capdtls.write(&buf).await?;
+                                }
+                                info!(
+                                    "[>] to {}: {} configuration message(s) queued for AirEngine",
+                                    peer, queued
+                                );
+                                logx::device(format!(
+                                    "pushed {} WLAN config(s) to {} in Run state",
+                                    pushed_wlans,
                                     peer
                                 ));
                             }
@@ -1913,12 +2876,29 @@ async fn handle_session(
                             debug!("[<] from {}: echo resp (seq {})", peer, seq);
                         }
 
-                        (WtpState::Run, t) if t == MsgType::WLAN_CONFIG_UPDATE_RESP => {
+                        (WtpState::Run, t)
+                            if profile == vendor::profile::VendorProfile::Huawei
+                                && t == vendor::huawei::HUAWEI_PRIVATE_CONFIG_RESP =>
+                        {
+                            // Huawei private configuration response
+                            // (0x0007DB82): releases the next serialized push.
+                            info!(
+                                "[<] from {}: private configuration resp (seq {})",
+                                peer, seq
+                            );
+                            for buf in ctx.release_push() {
+                                capdtls.write(&buf).await?;
+                            }
+                        }
+
+                        (WtpState::Run, t)
+                            if t == MsgType::WLAN_CONFIG_UPDATE_RESP =>
+                        {
                             // Reply to the IEEE 802.11 WLAN Configuration Request
-                            // (3398913) shared by TP-Link and Ruijie.
-                            // It echoes the private arguments the WTP accepted;
-                            // the push itself is not queued, so this only records
-                            // that the WTP answered.
+                            // (3398913), which TP-Link, Ruijie and Huawei all use.
+                            // It echoes the arguments the WTP accepted; the push
+                            // itself is not queued, so this only records that the
+                            // WTP answered and releases the next serialized WLAN.
                             info!("[<] from {}: WLAN configuration update resp (seq {})", peer, seq);
                             // Release the next serialized push, if any is due.
                             for buf in ctx.release_push() {
@@ -2146,6 +3126,82 @@ async fn handle_session(
 
                         (_, MsgType::CONFIG_UPDATE_RESP) => {
                             info!("[<] from {}: config update resp (seq {})", peer, seq);
+                            if profile == vendor::profile::VendorProfile::Huawei
+                                && fw_upgrade.state == firmware::UpgradeState::Announced
+                            {
+                                let code = vendor::huawei::result_code_be(&msg).unwrap_or(0xff);
+                                info!(
+                                    "[<] from {}: Huawei update decision result {}",
+                                    peer, code
+                                );
+                                match code {
+                                    1 => {
+                                        logx::firmware(format!(
+                                            "Huawei WTP {} accepted update request; awaiting image data request",
+                                            device::mac_to_str(ctx.mac.unwrap_or([0; 6]))
+                                        ));
+                                    }
+                                    0 if huawei_fw
+                                        .as_ref()
+                                        .is_some_and(|h| h.kind == firmware::FirmwareKind::Full) =>
+                                    {
+                                        // The AP already holds the announced image as
+                                        // next startup: reset it into the new image.
+                                        let name = fw_upgrade
+                                            .image_id
+                                            .as_ref()
+                                            .map(|id| id.name.clone())
+                                            .unwrap_or_else(|| RESET_IMAGE_NAME.to_vec());
+                                        fw_upgrade.abort();
+                                        if let Some(id) = fw_record_id.take() {
+                                            let _ = fw.mark_done(id);
+                                        }
+                                        if ctx.state == WtpState::Run {
+                                            let reset =
+                                                vendor::huawei::reset_request(ctx.next_seq(), &name);
+                                            let buf = reset.encode_for(frame(profile));
+                                            capdtls.write(&buf).await?;
+                                            ctx.set_last_sent(&reset, buf);
+                                            fw_upgrade.reset_sent();
+                                            logx::firmware(format!(
+                                                "Huawei WTP {} already holds the image; reset requested",
+                                                device::mac_to_str(ctx.mac.unwrap_or([0; 6]))
+                                            ));
+                                        } else {
+                                            // Join-time path: the AP resets itself when
+                                            // the image is already the next startup one.
+                                            fw_upgrade.finish();
+                                            logx::firmware(format!(
+                                                "Huawei WTP {} already holds the image; AP will restart itself",
+                                                device::mac_to_str(ctx.mac.unwrap_or([0; 6]))
+                                            ));
+                                        }
+                                    }
+                                    2 => {
+                                        logx::firmware(format!(
+                                            "Huawei WTP {} already runs the announced version",
+                                            device::mac_to_str(ctx.mac.unwrap_or([0; 6]))
+                                        ));
+                                        fw_upgrade.abort();
+                                    }
+                                    other => {
+                                        warn!(
+                                            "[!] from {}: Huawei update request rejected (result {})",
+                                            peer, other
+                                        );
+                                        fw_upgrade.abort();
+                                    }
+                                }
+                                if ctx.last_sent.as_ref().map(|l| l.msg_type)
+                                    == Some(MsgType::CONFIG_UPDATE_REQ)
+                                {
+                                    ctx.last_sent = None;
+                                }
+                                for buf in ctx.release_push() {
+                                    capdtls.write(&buf).await?;
+                                }
+                                continue;
+                            }
                             // H3C WTPs answer with tag 33 (Result Code) as a 4-byte
                             // big-endian value (AX60 CWAssembleConfigurationUpdateResponse
                             // 0x3029c); 0 means applied, non-zero rejects the update.
@@ -2237,6 +3293,23 @@ async fn handle_session(
                         // itself once the transfer completes.
                         (WtpState::Join | WtpState::Configure | WtpState::ImageData, MsgType::IMAGE_DATA_REQ) => {
                             info!("[<] from {}: image data req (seq {})", peer, seq);
+                            if profile == vendor::profile::VendorProfile::Huawei {
+                                handle_huawei_image_data_req(
+                                    &mut capdtls,
+                                    &mut ctx,
+                                    &mut fw_upgrade,
+                                    &mut huawei_fw,
+                                    &mut huawei_piece_index,
+                                    &mut fw_record_id,
+                                    &fw,
+                                    profile,
+                                    peer,
+                                    seq,
+                                    &msg,
+                                )
+                                .await?;
+                                continue;
+                            }
                             let wants = elems.contains_key(&MsgElemType::INIT_DOWNLOAD)
                                 || elems.contains_key(&MsgElemType::IMAGE_ID);
                             if !wants {
@@ -2308,6 +3381,23 @@ async fn handle_session(
                         // the AC sends a Reset Request.
                         (WtpState::Run, MsgType::IMAGE_DATA_REQ) => {
                             info!("[<] from {}: image data req (seq {})", peer, seq);
+                            if profile == vendor::profile::VendorProfile::Huawei {
+                                handle_huawei_image_data_req(
+                                    &mut capdtls,
+                                    &mut ctx,
+                                    &mut fw_upgrade,
+                                    &mut huawei_fw,
+                                    &mut huawei_piece_index,
+                                    &mut fw_record_id,
+                                    &fw,
+                                    profile,
+                                    peer,
+                                    seq,
+                                    &msg,
+                                )
+                                .await?;
+                                continue;
+                            }
                             let wants = elems.contains_key(&MsgElemType::INIT_DOWNLOAD)
                                 || elems.contains_key(&MsgElemType::IMAGE_ID);
                             if !wants {
@@ -2359,6 +3449,21 @@ async fn handle_session(
 
                         (WtpState::Run | WtpState::ImageData, MsgType::IMAGE_DATA_RESP) => {
                             info!("[<] from {}: image data resp (seq {})", peer, seq);
+                            if profile == vendor::profile::VendorProfile::Huawei {
+                                handle_huawei_image_data_resp(
+                                    &mut capdtls,
+                                    &mut ctx,
+                                    &mut fw_upgrade,
+                                    &huawei_fw,
+                                    &mut huawei_piece_index,
+                                    profile,
+                                    peer,
+                                    seq,
+                                    &msg,
+                                )
+                                .await?;
+                                continue;
+                            }
                             if fw_upgrade.pending_seq != Some(seq) || fw_upgrade.inflight.is_none() {
                                 debug!("[<] from {}: image data resp does not ack the in-flight block", peer);
                                 continue;
@@ -2440,6 +3545,17 @@ async fn handle_session(
                                     device::mac_to_str(ctx.mac.unwrap_or([0; 6])),
                                     code
                                 ));
+                                ctx.last_sent = None;
+                            } else if psk_reset_attempts > 0 && fw_record_id.is_none() {
+                                // PSK bootstrap reset acknowledged; the WTP
+                                // reconnects with PSK DTLS after rebooting.
+                                logx::device(format!(
+                                    "WTP {} acked PSK bootstrap reset; reconnecting",
+                                    peer
+                                ));
+                                psk_reset_due = None;
+                                psk_reset_attempts = 0;
+                                bootstrap_peers.lock().await.remove(&peer.ip());
                                 ctx.last_sent = None;
                             } else {
                                 // Firmware-driven reset completing the upgrade.
@@ -2543,6 +3659,34 @@ async fn handle_session(
                     }
                 }
 
+                // PSK bootstrap: restart the WTP after the PSK was delivered so
+                // it re-discovers and joins over PSK DTLS.
+                if let Some(at) = psk_reset_due {
+                    if now >= at {
+                        let reset = profile.reset_request(ctx.next_seq(), RESET_IMAGE_NAME);
+                        let buf = reset.encode_for(frame(profile));
+                        capdtls.write(&buf).await?;
+                        ctx.set_last_sent(&reset, buf);
+                        psk_reset_attempts += 1;
+                        if psk_reset_attempts < RESET_ATTEMPTS {
+                            psk_reset_due = Some(now + RESET_RETRY);
+                            logx::device(format!(
+                                "PSK reset sent to {} (attempt {}, seq {}); retrying in {}s if the WTP keeps the session",
+                                peer,
+                                psk_reset_attempts,
+                                reset.hdr.seq_num,
+                                RESET_RETRY.as_secs()
+                            ));
+                        } else {
+                            psk_reset_due = None;
+                            logx::device(format!(
+                                "PSK reset sent to {} (attempt {}, seq {}); no more retries",
+                                peer, psk_reset_attempts, reset.hdr.seq_num
+                            ));
+                        }
+                    }
+                }
+
 
                 let retrans_interval = ctx
                     .last_sent
@@ -2615,63 +3759,121 @@ async fn handle_session(
                 }
             }
 
-            cmd = upgrade_rx.recv(), if !outstanding && ctx.state == WtpState::Run => {
+            cmd = upgrade_rx.recv(), if !outstanding
+                && ctx.state == WtpState::Run
+                && ctx.push_queue.is_empty()
+                && ctx.push_burst.is_empty() => {
                 match cmd {
                     Some(firmware::UpgradeCmd::Start {
                         image,
                         name,
                         version,
+                        kind,
+                        base_version,
                     }) => {
                         info!("[>] to {}: firmware download announced via management plane", peer);
-                        let name_bytes = name.as_bytes().to_vec();
-                        // TP-Link identifies an image by the 14-byte binary
-                        // version AC100 extracts from the image, not by its
-                        // file name; other profiles keep the textual name.
-                        let (vendor_id, payload) = match profile {
-                            vendor::profile::VendorProfile::TpLink => (
-                                vendor::tplink::VENDOR_ID,
-                                vendor::tplink::image_version(&name).to_vec(),
-                            ),
-                            _ => (0, name_bytes.clone()),
-                        };
-                        let image_id = firmware::ImageIdentifier { vendor_id, name: payload };
-                        fw_upgrade.announce(image, IMAGE_BLOCK_SIZE, image_id.clone());
-                        // RFC 5415 9.1 (Run state): announce the image in a
-                        // Configuration Update Request; the WTP replies and
-                        // then asks for the data with Initiate Download.
-                        let req = match profile {
-                            vendor::profile::VendorProfile::H3c => {
-                                config::config_update(
+                        if profile == vendor::profile::VendorProfile::Huawei {
+                            let hw = HuaweiFwInfo {
+                                kind,
+                                file_name: name.clone(),
+                                version: version.clone(),
+                                base_version,
+                            };
+                            huawei_fw = Some(hw);
+                            huawei_piece_index = 0;
+                            let image_id = firmware::ImageIdentifier {
+                                vendor_id: vendor::huawei::VENDOR_ID,
+                                name: version.as_bytes().to_vec(),
+                            };
+                            fw_upgrade.announce(image, HUAWEI_IMAGE_BLOCK_SIZE, image_id);
+                            let req = match kind {
+                                firmware::FirmwareKind::Patch => {
+                                    vendor::huawei::config_update_request_patch(
+                                        ctx.next_seq(),
+                                        &version,
+                                        0,
+                                    )
+                                }
+                                firmware::FirmwareKind::Full => {
+                                    vendor::huawei::config_update_request_full(
+                                        ctx.next_seq(),
+                                        &version,
+                                        0,
+                                    )
+                                }
+                            };
+                            let buf = req.encode_for(frame(profile));
+                            capdtls.write(&buf).await?;
+                            ctx.set_last_sent(&req, buf);
+                            logx::firmware(format!(
+                                "Huawei {} {} announced to {} for {} update",
+                                kind.as_str(),
+                                version,
+                                peer,
+                                if kind == firmware::FirmwareKind::Patch {
+                                    "patch"
+                                } else {
+                                    "full"
+                                }
+                            ));
+                        } else {
+                            let name_bytes = name.as_bytes().to_vec();
+                            // TP-Link identifies an image by the 14-byte binary
+                            // version AC100 extracts from the image, not by its
+                            // file name; other profiles keep the textual name.
+                            let (vendor_id, payload) = match profile {
+                                vendor::profile::VendorProfile::TpLink => (
+                                    vendor::tplink::VENDOR_ID,
+                                    vendor::tplink::image_version(&name).to_vec(),
+                                ),
+                                _ => (0, name_bytes.clone()),
+                            };
+                            let image_id =
+                                firmware::ImageIdentifier { vendor_id, name: payload };
+                            fw_upgrade.announce(image, IMAGE_BLOCK_SIZE, image_id.clone());
+                            // RFC 5415 9.1 (Run state): announce the image in a
+                            // Configuration Update Request; the WTP replies and
+                            // then asks for the data with Initiate Download.
+                            let req = match profile {
+                                vendor::profile::VendorProfile::H3c => {
+                                    config::config_update(
+                                        ctx.next_seq(),
+                                        &[],
+                                        &[vendor::h3c::ConfigUpdateElem::ImageIdentifier {
+                                            vendor_id: vendor::h3c::IMAGE_ID_PREFIX,
+                                            name: name_bytes,
+                                        }],
+                                    )
+                                }
+                                vendor::profile::VendorProfile::TpLink => {
+                                    vendor::tplink::image_update_request(
+                                        ctx.next_seq(),
+                                        &image_id.name,
+                                    )
+                                }
+                                vendor::profile::VendorProfile::Ruijie => config::config_update(
                                     ctx.next_seq(),
+                                    &[BaseElem::ImageId(vendor::ruijie::image_identifier(
+                                        &version, &name,
+                                    ))],
                                     &[],
-                                    &[vendor::h3c::ConfigUpdateElem::ImageIdentifier {
-                                        vendor_id: vendor::h3c::IMAGE_ID_PREFIX,
-                                        name: name_bytes,
-                                    }],
-                                )
-                            }
-                            vendor::profile::VendorProfile::TpLink => {
-                                vendor::tplink::image_update_request(ctx.next_seq(), &image_id.name)
-                            }
-                            vendor::profile::VendorProfile::Ruijie => config::config_update(
-                                ctx.next_seq(),
-                                &[BaseElem::ImageId(vendor::ruijie::image_identifier(
-                                    &version, &name,
-                                ))],
-                                &[],
-                            ),
-                            vendor::profile::VendorProfile::Rfc => config::config_update(
-                                ctx.next_seq(),
-                                &[BaseElem::ImageIdentifier(
-                                    crate::elements::ImageIdentifier::new(0, name_bytes),
-                                )],
-                                &[],
-                            ),
-                        };
-                        let buf = req.encode_for(frame(profile));
-                        capdtls.write(&buf).await?;
-                        ctx.set_last_sent(&req, buf);
-                        logx::firmware(format!("image {} announced to {} for download", name, peer));
+                                ),
+                                _ => config::config_update(
+                                    ctx.next_seq(),
+                                    &[BaseElem::ImageIdentifier(
+                                        crate::elements::ImageIdentifier::new(0, name_bytes),
+                                    )],
+                                    &[],
+                                ),
+                            };
+                            let buf = req.encode_for(frame(profile));
+                            capdtls.write(&buf).await?;
+                            ctx.set_last_sent(&req, buf);
+                            logx::firmware(format!(
+                                "image {} announced to {} for download",
+                                name, peer
+                            ));
+                        }
                     }
                     None => {}
                 }
@@ -2724,14 +3926,27 @@ async fn handle_session(
                                 [crate::vendor::h3c::ConfigUpdateElem::Led(v)] => {
                                     profile.led_update_request(ctx.next_seq(), *v != 0)
                                 }
-                                _ => config::config_update(ctx.next_seq(), &[], &elems),
+                                _ => Some(config::config_update(ctx.next_seq(), &[], &elems)),
                             };
-                            // Remember which tags are now outstanding so the
-                            // response handler can confirm (or reject) the push.
-                            cfg_status.mark_pushed(elems.iter().map(|e| e.tag()));
-                            let buf = req.encode_for(frame(profile));
-                            capdtls.write(&buf).await?;
-                            ctx.set_last_sent(&req, buf);
+                            match req {
+                                Some(req) => {
+                                    // Remember which tags are now outstanding so the
+                                    // response handler can confirm (or reject) the push.
+                                    cfg_status.mark_pushed(elems.iter().map(|e| e.tag()));
+                                    let buf = req.encode_for(frame(profile));
+                                    capdtls.write(&buf).await?;
+                                    ctx.set_last_sent(&req, buf);
+                                }
+                                None => {
+                                    // No LED carrier (Huawei): skipping keeps the
+                                    // status push from carrying an unanswered
+                                    // obligation.
+                                    info!(
+                                        "[i] to {}: LED control has no carrier for {:?}",
+                                        peer, profile
+                                    );
+                                }
+                            }
                         }
                     }
                     Some(config::ConfigUpdateCmd::Roaming { policy }) => {
@@ -2786,6 +4001,66 @@ async fn handle_session(
                                 let buf = req.encode_for(frame(profile));
                                 capdtls.write(&buf).await?;
                                 ctx.set_last_sent(&req, buf);
+                            }
+                            vendor::profile::VendorProfile::Huawei => {
+                                let mac = ctx.mac.unwrap_or([0; 6]);
+                                let wlans = match radios.list_wlans_enabled(mac) {
+                                    Ok(wlans) => wlans,
+                                    Err(e) => {
+                                        warn!(
+                                            "[!] to {}: cannot load enabled WLANs for WCTRL: {e}",
+                                            peer
+                                        );
+                                        Vec::new()
+                                    }
+                                };
+                                let mut radio_ids: Vec<u8> = match radios.list_by_device(mac) {
+                                    Ok(rs) => rs.into_iter().map(|r| r.radio_id).collect(),
+                                    Err(e) => {
+                                        warn!(
+                                            "[!] to {}: cannot load radios for WCTRL: {e}",
+                                            peer
+                                        );
+                                        Vec::new()
+                                    }
+                                };
+                                for w in &wlans {
+                                    if !(1..=16).contains(&w.wlan_id) {
+                                        warn!(
+                                            "[!] to {}: WLAN slot {}/{} skipped for WCTRL: outside 1..=16",
+                                            peer, w.radio_id, w.wlan_id
+                                        );
+                                        continue;
+                                    }
+                                    let req = vendor::huawei::wctrl_roaming_vap_request(
+                                        ctx.next_seq(),
+                                        w.radio_id,
+                                        w.wlan_id,
+                                        &policy,
+                                    );
+                                    ctx.push_msg(req.encode_for(frame(profile)));
+                                    if !radio_ids.contains(&w.radio_id) {
+                                        radio_ids.push(w.radio_id);
+                                    }
+                                }
+                                radio_ids.sort_unstable();
+                                radio_ids.dedup();
+                                for radio_id in radio_ids {
+                                    let req = vendor::huawei::wctrl_roaming_radio_request(
+                                        ctx.next_seq(),
+                                        radio_id,
+                                        &policy,
+                                    );
+                                    ctx.push_msg(req.encode_for(frame(profile)));
+                                }
+                                let queued = ctx.push_queue.len();
+                                for buf in ctx.release_push() {
+                                    capdtls.write(&buf).await?;
+                                }
+                                info!(
+                                    "[>] to {}: {} WCTRL roaming message(s) queued for AirEngine",
+                                    peer, queued
+                                );
                             }
                             other => {
                                 // Ruijie 11r is CLI-only and 11v needs the data
@@ -2852,14 +4127,17 @@ fn dtls_identity_path(prof: vendor::profile::VendorProfile) -> std::path::PathBu
 
 /// Builds the DTLS handshake configuration.
 ///
-/// The server identity is resolved as vendor override (`certs/<vendor>/server.pem`),
-/// then the shared `certs/default/server.pem`. Every profile
-/// uses server-only authentication: neither the tested TP-Link nor H3C WTPs verify the
-/// AC certificate, and none require the AC to ask for a client certificate. If no
-/// identity exists at all, a self-signed Ed25519 certificate is used.
+/// The certificate identity is resolved as vendor override
+/// (`certs/<vendor>/server.pem`), then the shared `certs/default/server.pem`.
+/// H3C and TP-Link use server-only static-RSA CBC suites; Huawei adds
+/// ECDHE-RSA-GCM and, when `psk` is supplied, PSK-AES128-GCM-SHA256 for its
+/// PSK bootstrap and session. If no certificate exists at all, a self-signed
+/// Ed25519 certificate is used.
 fn generate_dtls_config(
     prof: vendor::profile::VendorProfile,
+    psk: Option<&str>,
 ) -> Result<Arc<rtc_dtls::config::HandshakeConfig>> {
+    use rtc_dtls::cipher_suite::CipherSuiteId;
     use rtc_dtls::config::ConfigBuilder;
     use rtc_dtls::crypto::Certificate;
     use rtc_dtls::crypto_provider;
@@ -2872,25 +4150,48 @@ fn generate_dtls_config(
     if identity_path.exists() {
         let identity = dtls_local::load_identity_file(&identity_path)?;
         let cert = Certificate::from_signing_key(identity.certificate_chain, identity.signing_key);
-        let config = ConfigBuilder::default()
+        // Static-RSA CBC suites cover the H3C and TP-Link WTPs. The AirEngine
+        // firmware offers only ECDHE-RSA-GCM suites on its certificate path
+        // (`ECDHE-RSA-AES256-GCM-SHA384:ECDHE-RSA-AES128-GCM-SHA256`), so the
+        // one AES-128-GCM suite rtc-dtls implements is added for Huawei.
+        let mut cipher_suites = vec![
+            CipherSuiteId::Tls_Rsa_With_Aes_128_Cbc_Sha,
+            CipherSuiteId::Tls_Rsa_With_Aes_256_Cbc_Sha,
+        ];
+        if prof == vendor::profile::VendorProfile::Huawei {
+            cipher_suites.push(CipherSuiteId::Tls_Ecdhe_Rsa_With_Aes_128_Gcm_Sha256);
+        }
+        if psk.is_some() {
+            // AirEngine offers PSK-AES256-GCM-SHA384 and PSK-AES128-GCM-SHA256
+            // in method 1; rtc-dtls implements the AES-128 GCM suite.
+            cipher_suites.push(CipherSuiteId::Tls_Psk_With_Aes_128_Gcm_Sha256);
+        }
+        let mut builder = ConfigBuilder::default()
             .with_crypto_provider(provider)
             .with_certificates(vec![cert])
-            .with_cipher_suites(vec![
-                rtc_dtls::cipher_suite::CipherSuiteId::Tls_Rsa_With_Aes_128_Cbc_Sha,
-                rtc_dtls::cipher_suite::CipherSuiteId::Tls_Rsa_With_Aes_256_Cbc_Sha,
-            ])
+            .with_cipher_suites(cipher_suites)
             .with_signature_schemes(vec![
                 SignatureScheme::Pkcs1WithSha256,
                 SignatureScheme::Pkcs1WithSha1,
             ])
             .with_insecure_hashes(true)
-            .with_insecure_verification(true)
+            .with_insecure_verification(true);
+        if let Some(key) = psk {
+            let key = key.as_bytes().to_vec();
+            builder = builder.with_psk(Some(Arc::new(move |_hint: &[u8]| Ok(key.clone()))));
+        }
+        let config = builder
             .build(false, None)
             .map_err(|e| anyhow!("DTLS config: {e}"))?;
         info!(
-            "DTLS identity for {}: {}",
+            "DTLS identity for {}: {} ({})",
             prof.vendor_name(),
-            identity_path.display()
+            identity_path.display(),
+            if psk.is_some() {
+                "PSK + certificate"
+            } else {
+                "certificate"
+            }
         );
         return Ok(Arc::new(config));
     }
@@ -2914,9 +4215,16 @@ fn generate_dtls_config(
     let cert =
         Certificate::generate_self_signed(vec!["miniac.local".to_string()], provider.crypto())
             .map_err(|e| anyhow!("self-signed certificate: {e}"))?;
-    let config = ConfigBuilder::default()
+    let mut builder = ConfigBuilder::default()
         .with_crypto_provider(provider)
-        .with_certificates(vec![cert])
+        .with_certificates(vec![cert]);
+    if let Some(key) = psk {
+        let key = key.as_bytes().to_vec();
+        builder = builder
+            .with_cipher_suites(vec![CipherSuiteId::Tls_Psk_With_Aes_128_Gcm_Sha256])
+            .with_psk(Some(Arc::new(move |_hint: &[u8]| Ok(key.clone()))));
+    }
+    let config = builder
         .build(false, None)
         .map_err(|e| anyhow!("DTLS config: {e}"))?;
     Ok(Arc::new(config))

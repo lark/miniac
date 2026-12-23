@@ -295,6 +295,48 @@ acme | ap-1 | | btm.ap_local | requires_data_plane | fixture |
     }
 
     #[test]
+    fn embedded_huawei_caps_are_declared_and_effective() {
+        let r = FeatureRegistry::from_text(ROAMING_CAPS_TEXT).unwrap();
+        let hw = r.caps_for("huawei", "AirEngine 5773", "");
+        // AP-side facts from the AirEngine firmware.
+        assert_eq!(hw.level(Feature::AkmPsk), Some(SupportLevel::Native));
+        assert_eq!(hw.level(Feature::AkmSae), Some(SupportLevel::Native));
+        assert_eq!(hw.level(Feature::AkmEap), Some(SupportLevel::AcAssisted));
+        assert_eq!(hw.level(Feature::CipherCcmp), Some(SupportLevel::Native));
+        assert_eq!(hw.level(Feature::PmfRequired), Some(SupportLevel::Native));
+        assert_eq!(
+            hw.level(Feature::RrmNeighborReport),
+            Some(SupportLevel::AcAssisted)
+        );
+        assert_eq!(hw.level(Feature::FtSae), Some(SupportLevel::Unsupported));
+
+        // Effective: WLAN selectors work; WCTRL carries 11k/11v/11r and band
+        // steering; unsupported details keep failing closed.
+        assert_eq!(hw.effective(Feature::CipherCcmp), SupportLevel::Native);
+        assert_eq!(hw.effective(Feature::AkmPsk), SupportLevel::Native);
+        assert_eq!(hw.effective(Feature::AkmEap), SupportLevel::AcAssisted);
+        assert_eq!(hw.effective(Feature::PmfRequired), SupportLevel::Native);
+        assert_eq!(
+            hw.effective(Feature::RrmNeighborReport),
+            SupportLevel::AcAssisted
+        );
+        assert_eq!(hw.effective(Feature::BtmApLocal), SupportLevel::AcAssisted);
+        assert_eq!(hw.effective(Feature::FtPsk), SupportLevel::AcAssisted);
+        assert_eq!(hw.effective(Feature::PmkLocal), SupportLevel::AcAssisted);
+        assert_eq!(
+            hw.effective(Feature::SteerBandSteer),
+            SupportLevel::AcAssisted
+        );
+        assert_eq!(
+            hw.effective(Feature::CipherGcmp256),
+            SupportLevel::Unsupported
+        );
+        assert_eq!(hw.effective(Feature::SecMab), SupportLevel::Unsupported);
+        // AP-only facts ignore the AC side.
+        assert_eq!(hw.effective(Feature::PmkNone), SupportLevel::Native);
+    }
+
+    #[test]
     fn lookup_is_case_and_prefix_insensitive() {
         let r = FeatureRegistry::from_text(FIXTURE).unwrap();
         assert_eq!(

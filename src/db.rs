@@ -28,7 +28,8 @@ CREATE TABLE IF NOT EXISTS devices (
     last_seen   INTEGER NOT NULL,
     joined_at   INTEGER,
     approved    INTEGER NOT NULL DEFAULT 0, -- 0=pending(awaiting admin), 1=managed
-    led_on      INTEGER                     -- NULL=unknown, 0=off, 1=on
+    led_on      INTEGER,                    -- NULL=unknown, 0=off, 1=on
+    psk         TEXT                        -- per-device DTLS bootstrap PSK (NULL until provisioned)
 );
 
 CREATE TABLE IF NOT EXISTS radios (
@@ -179,6 +180,10 @@ CREATE TABLE IF NOT EXISTS firmware_images (
     hash        BLOB NOT NULL,             -- 16-byte MD5 image hash (RFC 5415)
     stored_path TEXT NOT NULL,             -- relative path under the firmware root
     uploaded_at INTEGER NOT NULL,
+    kind        TEXT NOT NULL DEFAULT 'full', -- full system image or patch
+    base_version TEXT NOT NULL DEFAULT '', -- patch baseline versions (comma separated)
+    inner_version TEXT NOT NULL DEFAULT '', -- vendor build/inner version
+    models      TEXT NOT NULL DEFAULT '',  -- newline separated supported models
     UNIQUE(vendor, model, hw_version, file_name)
 );
 
@@ -234,6 +239,16 @@ CREATE TABLE IF NOT EXISTS radio_wlans (
     client_count INTEGER NOT NULL DEFAULT 0,
     vlan_id      INTEGER NOT NULL DEFAULT 0,
     rekey_period INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (mac, radio_id, wlan_id)
+);
+
+-- Huawei enterprise profiles last pushed to a WTP, keyed by (mac, radio_id,
+-- wlan_id). The next join diffs this against the enabled enterprise WLANs so
+-- profiles for removed/disabled/non-enterprise slots can be deleted.
+CREATE TABLE IF NOT EXISTS huawei_profiles (
+    mac      BLOB NOT NULL,                -- owning WTP MAC (6 raw bytes)
+    radio_id INTEGER NOT NULL,
+    wlan_id  INTEGER NOT NULL,
     PRIMARY KEY (mac, radio_id, wlan_id)
 );
 
@@ -410,6 +425,7 @@ impl Db {
             &[
                 ("approved", "INTEGER NOT NULL DEFAULT 0"),
                 ("led_on", "INTEGER"),
+                ("psk", "TEXT"),
             ],
         )
         .context("migrate devices.approved")?;
@@ -417,7 +433,13 @@ impl Db {
         ensure_columns(
             &conn,
             "firmware_images",
-            &[("version", "TEXT NOT NULL DEFAULT ''")],
+            &[
+                ("version", "TEXT NOT NULL DEFAULT ''"),
+                ("kind", "TEXT NOT NULL DEFAULT 'full'"),
+                ("base_version", "TEXT NOT NULL DEFAULT ''"),
+                ("inner_version", "TEXT NOT NULL DEFAULT ''"),
+                ("models", "TEXT NOT NULL DEFAULT ''"),
+            ],
         )
         .context("migrate firmware_images.version")?;
         ensure_columns(
@@ -455,12 +477,8 @@ impl Db {
             &[("bandwidth", "INTEGER NOT NULL DEFAULT 20")],
         )
         .context("migrate global_radio.bandwidth")?;
-        ensure_columns(
-            &conn,
-            "ap_override",
-            &[("bandwidth", "INTEGER")],
-        )
-        .context("migrate ap_override.bandwidth")?;
+        ensure_columns(&conn, "ap_override", &[("bandwidth", "INTEGER")])
+            .context("migrate ap_override.bandwidth")?;
         // Pre-split databases stored the policy in one `security` string and the
         // cipher in the integer `cipher` column (same 1/2/3 numbering). Detect the
         // missing `akm` column before adding it, so the one-time split runs
@@ -666,6 +684,7 @@ mod tests {
             vec![
                 ("h3c".to_string(), String::new(), String::new(), 7, 7),
                 ("h3c".to_string(), "ax60".to_string(), String::new(), 7, 7),
+                ("huawei".to_string(), String::new(), String::new(), 31, 7),
                 ("ruijie".to_string(), String::new(), String::new(), 0, 0),
                 (
                     "ruijie".to_string(),
@@ -794,11 +813,7 @@ mod tests {
 /// Add any missing columns to `table`, for databases created before the column
 /// existed (the CREATE TABLE IF NOT EXISTS is a no-op there). `ddl` is the
 /// full `type ... DEFAULT ...` clause used by both CREATE TABLE and ALTER.
-fn ensure_columns(
-    conn: &Connection,
-    table: &str,
-    cols: &[(&str, &str)],
-) -> rusqlite::Result<()> {
+fn ensure_columns(conn: &Connection, table: &str, cols: &[(&str, &str)]) -> rusqlite::Result<()> {
     let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
     let existing: Vec<String> = stmt
         .query_map([], |r| r.get::<_, String>(1))?

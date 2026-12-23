@@ -7,7 +7,7 @@
 #
 # Record format, one per line, '|'-separated (9 fields):
 #   vendor | model | version | akm | cipher | pmf | limits | source | notes
-#     vendor  : profile token, one of 'h3c' | 'tplink' | 'ruijie' | 'rfc'
+#     vendor  : profile token, one of 'h3c' | 'huawei' | 'tplink' | 'ruijie' | 'rfc'
 #     model   : device model; empty = any model of the vendor
 #     version : firmware/hardware version; empty = any version
 #     akm     : comma list of open, psk, psk-sae, sae, dot1x, ft-dot1x
@@ -59,3 +59,11 @@ tplink | 7ap5100hi | | open,psk,psk-sae,dot1x | ccmp | disabled,capable | max_cl
 tplink | 7ap5102hi | | open,psk,psk-sae,dot1x | ccmp | disabled,capable | max_clients=1-256 | same dms AC surface as the 5100HI (bin/dms byte-identical for the WLAN parse/apply paths); SEC_OPTION mode 1/4/2 | 5102HI: WPA2-PSK, WPA2/WPA3-SAE mixed mode and 802.1X usable; no SAE-only mode and no PMF field; 256 clients per radio; TKIP uncharacterized
 ruijie | rg-ap120-a | | open,psk | ccmp | disabled,capable,required | | RSN IE via element 1029 (0x4b417c) forwarded to the driver; akm.psk/cipher.ccmp/pmf native per roaming_caps | no WPA3-SAE; open uses the same 1024 key field without an RSN IE; TKIP and a per-SSID client limit are unverified
 ruijie | rg-ap1920 | | open,psk,sae | ccmp | disabled,capable,required | | RSN IE via element 1029 forwarded to the driver; WPA3-SAE and 802.11w native per roaming_caps | FT-SAE is local-CLI only; open uses the same 1024 key field without an RSN IE; TKIP and a per-SSID client limit are unverified
+
+# --- Huawei AirEngine (VRP) -------------------------------------------------
+# The AP supports open/PSK/WPA3/802.1X security with TKIP/CCMP and PMF.
+# The private configuration message (CAPWAP 0x0007DB81, element 37) carries
+# YANG path/value records with operation bitmasks (C=0x01, D=0x02, U=0x04,
+# M=0x10, B=0x20, S=0x40) and `[profile-name=<name>]` list instances, so
+# AP-as-NAS enterprise WLANs are expressible.
+huawei | | | open,psk,psk-sae,sae,dot1x | tkip,ccmp,tkip+ccmp | disabled,capable,required | | AirEngine 5773 firmware: security modes + private config (msg 0x0007DB81, elem 37) | 802.1X/AP-as-NAS uses the private config; enterprise needs the RADIUS endpoint; TKIP/PMF per AP capabilities
